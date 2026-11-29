@@ -16,6 +16,21 @@ export async function GET(req: NextRequest) {
   const tf = req.nextUrl.searchParams.get("tf") || "5m";
   const mt5Tf = TF_MAP[tf] || 5;
 
+  const vpsUrl = process.env.VPS_API_URL;
+  if (vpsUrl) {
+    try {
+      const res = await fetch(
+        `${vpsUrl.replace(/\/$/, "")}/api/mt5/candles?symbol=${encodeURIComponent(symbol)}&tf=${encodeURIComponent(tf)}`,
+        { cache: "no-store", headers: { "Content-Type": "application/json" } }
+      );
+      if (res.ok) {
+        return NextResponse.json(await res.json());
+      }
+    } catch {
+      // fallback
+    }
+  }
+
   if (process.platform !== "win32") {
     return NextResponse.json({ ok: false, reason: "non_windows_host", candles: [] });
   }

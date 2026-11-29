@@ -68,6 +68,21 @@ print(json.dumps(out))
 `;
 
 export async function GET() {
+  const vpsUrl = process.env.VPS_API_URL;
+  if (vpsUrl) {
+    try {
+      const res = await fetch(`${vpsUrl.replace(/\/$/, "")}/api/mt5/overview`, {
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+      });
+      if (res.ok) {
+        return NextResponse.json(await res.json());
+      }
+    } catch (e) {
+      // fallback to local check below
+    }
+  }
+
   if (process.platform !== "win32") {
     return NextResponse.json({ ok: false, reason: "non_windows_host" });
   }

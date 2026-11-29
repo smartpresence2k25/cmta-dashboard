@@ -11,6 +11,21 @@ export async function GET(
   context: { params: Promise<{ botId: string }> }
 ) {
   const { botId } = await context.params;
+
+  const vpsUrl = process.env.VPS_API_URL;
+  if (vpsUrl) {
+    try {
+      const res = await fetch(`${vpsUrl.replace(/\/$/, "")}/api/configs/${encodeURIComponent(botId)}`, {
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+      });
+      if (res.ok) {
+        return NextResponse.json(await res.json());
+      }
+    } catch {
+      // fallback
+    }
+  }
   if (botId === "vanguard") {
     try {
       const raw = await fs.readFile(VANGUARD_CFG, "utf-8");
@@ -107,6 +122,22 @@ export async function PUT(
 ) {
   const { botId } = await context.params;
   const body = await req.json();
+
+  const vpsUrl = process.env.VPS_API_URL;
+  if (vpsUrl) {
+    try {
+      const res = await fetch(`${vpsUrl.replace(/\/$/, "")}/api/configs/${encodeURIComponent(botId)}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (res.ok) {
+        return NextResponse.json(await res.json());
+      }
+    } catch {
+      // fallback
+    }
+  }
   if (botId === "vanguard") {
     try {
       // 2026-11-29 (code audit D7). This used to write `body` verbatim, straight over the live
