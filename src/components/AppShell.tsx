@@ -22,8 +22,10 @@ const NAV_ITEMS = [
   { href: "/bots", label: "Bot Fleet", icon: Bot },
   { href: "/scoreboard", label: "Scoreboard", icon: Trophy },
   { href: "/notes", label: "Obsidian Notes", icon: NotebookPen },
-  { href: "/bots/vanguard", label: "Vanguard Engine", icon: Bot },
-  { href: "/bots/mql5-cand80-gold", label: "GG CAND-80", icon: Bot },
+  { href: "/bots/vanguard", label: "Vanguard v2.2", icon: Bot },
+  { href: "/bots/vanguard-v21", label: "Vanguard v2.1", icon: Bot },
+  { href: "/bots/mql5-cand80-gold", label: "GG CAND-80 v1.1", icon: Bot },
+  { href: "/bots/gg-original", label: "GG CAND-80 v1.0", icon: Bot },
 ];
 
 /** One bot in the rail: initials in a ring, lit only when the engine is actually running. */
@@ -90,9 +92,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }
 
   const ggPos = telemetry["mql5-cand80-gold"]?.open_positions?.length ?? 0;
+  const ggOrigPos = telemetry["gg-original"]?.open_positions?.length ?? 0;
   const vgPos = telemetry["vanguard"]?.open_positions?.length ?? 0;
+  const vg21Pos = telemetry["vanguard-v21"]?.open_positions?.length ?? 0;
   const ggActive = telemetry["mql5-cand80-gold"]?.status !== "PAUSED";
+  const ggOrigActive = telemetry["gg-original"]?.status !== "PAUSED";
   const vgActive = telemetry["vanguard"]?.status !== "PAUSED";
+  const vg21Active = telemetry["vanguard-v21"]?.status !== "PAUSED";
   const linkTone = localMt5Connected || connected ? "buy" : "warn";
   const linkLabel = localMt5Connected
     ? "MT5 local connected"
@@ -140,17 +146,31 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <div className="flex flex-col items-center gap-3">
             <RailBot
               href="/bots/mql5-cand80-gold"
-              initials="GG"
-              label="GG CAND-80"
+              initials="G1"
+              label="GG CAND-80 v1.1"
               active={ggActive}
               openCount={ggPos}
             />
             <RailBot
+              href="/bots/gg-original"
+              initials="G0"
+              label="GG CAND-80 v1.0"
+              active={ggOrigActive}
+              openCount={ggOrigPos}
+            />
+            <RailBot
               href="/bots/vanguard"
-              initials="VG"
-              label="Vanguard"
+              initials="V2"
+              label="Vanguard v2.2"
               active={vgActive}
               openCount={vgPos}
+            />
+            <RailBot
+              href="/bots/vanguard-v21"
+              initials="V1"
+              label="Vanguard v2.1"
+              active={vg21Active}
+              openCount={vg21Pos}
             />
           </div>
         </div>

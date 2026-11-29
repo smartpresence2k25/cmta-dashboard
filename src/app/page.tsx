@@ -163,7 +163,7 @@ export default function HomePage() {
               </span>
             </div>
             <div className="mt-2.5">
-              <Meter pct={Math.max(8, runningCount * 50)} />
+              <Meter pct={Math.min(100, Math.max(8, runningCount * 25))} />
             </div>
             <div className={`num mt-2 text-xs font-semibold ${pnlClass(todayNet)}`}>
               {money(todayNet)} net today
@@ -189,7 +189,14 @@ export default function HomePage() {
       {configTarget && (
         <ConfigModal
           botId={configTarget}
-          codeName={configTarget === "vanguard" ? "Vanguard" : "GG CAND-80"}
+          codeName={
+            ({
+              vanguard: "Vanguard v2.2",
+              "vanguard-v21": "Vanguard v2.1",
+              "mql5-cand80-gold": "GG CAND-80 v1.1",
+              "gg-original": "GG CAND-80 v1.0",
+            } as Record<string, string>)[configTarget] ?? configTarget
+          }
           open={Boolean(configTarget)}
           onClose={() => setConfigTarget(null)}
         />

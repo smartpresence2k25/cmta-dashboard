@@ -13,19 +13,35 @@ import { Badge, PageHeader, Tile, money, pnlClass } from "@/components/ui";
 const BOTS = [
   {
     id: "vanguard",
-    name: "Vanguard",
+    name: "Vanguard v2.2",
     type: "PYTHON_BOT",
     symbol: "BTCUSDz",
     magic: 1001,
-    description: "Binance CVD + Level-2 DOM + 5m SMC scalper",
+    description: "Binance CVD + Level-2 DOM + 5m SMC scalper (cvd_dom_scalper.py)",
+  },
+  {
+    id: "vanguard-v21",
+    name: "Vanguard v2.1",
+    type: "PYTHON_BOT",
+    symbol: "BTCUSDz",
+    magic: 26112503,
+    description: "Binance aggTrade order-flow momentum scalper (bot.py)",
   },
   {
     id: "mql5-cand80-gold",
-    name: "GG CAND-80",
-    type: "MQL5_EA",
+    name: "GG CAND-80 v1.1",
+    type: "PYTHON_BOT",
     symbol: "XAUUSD247z",
-    magic: 2002,
-    description: "H1 Donchian(12) + 1.5x volume spike + real-tick micro-trail",
+    magic: 998899,
+    description: "H1 Donchian(12) + 1.5x volume spike + split micro-trail (live.py)",
+  },
+  {
+    id: "gg-original",
+    name: "GG CAND-80 v1.0",
+    type: "PYTHON_BOT",
+    symbol: "XAUUSD247z",
+    magic: 998898,
+    description: "Original H1 Donchian(12) + 1.5x volume spike + native trail (original_live.py)",
   },
 ];
 

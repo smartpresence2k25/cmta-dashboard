@@ -131,10 +131,12 @@ function groupMt5Deals(deals: Mt5Deal[]): BotTrade[] {
     const outDeal = outs[outs.length - 1];
     const magic = inDeal.magic;
     let botId = "other";
-    // Vanguard v2.1+ cohort only (1001 or 26112504 on/after 2026-11-27)
+    // Route each deal to its exact bot cohort by magic number
     if (magic === 1001) botId = "vanguard";
     else if (magic === 26112504 && inDeal.time >= 1795737600) botId = "vanguard";
+    else if (magic === 26112503) botId = "vanguard-v21";
     else if (magic === 2002 || magic === 998899) botId = "mql5-cand80-gold";
+    else if (magic === 998898) botId = "gg-original";
     else continue;
 
     const gross = legs.reduce((a, l) => a + l.profit, 0);
@@ -185,9 +187,35 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
       stats: { ...EMPTY_STATS },
       updated_at: "",
     },
+    "vanguard-v21": {
+      bot_id: "vanguard-v21",
+      bot_type: "PYTHON_BOT",
+      status: "OFFLINE",
+      symbol: "BTCUSDz",
+      balance: 0,
+      equity: 0,
+      open_positions: [],
+      last_signal: "Waiting for live telemetry...",
+      error_log: "",
+      stats: { ...EMPTY_STATS },
+      updated_at: "",
+    },
     "mql5-cand80-gold": {
       bot_id: "mql5-cand80-gold",
-      bot_type: "MQL5_EA",
+      bot_type: "PYTHON_BOT",
+      status: "OFFLINE",
+      symbol: "XAUUSD247z",
+      balance: 0,
+      equity: 0,
+      open_positions: [],
+      last_signal: "Waiting for live telemetry...",
+      error_log: "",
+      stats: { ...EMPTY_STATS },
+      updated_at: "",
+    },
+    "gg-original": {
+      bot_id: "gg-original",
+      bot_type: "PYTHON_BOT",
       status: "OFFLINE",
       symbol: "XAUUSD247z",
       balance: 0,
@@ -246,25 +274,27 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
 
     // 2. Fetch from local MT5 Bridge (if running on localhost Windows) & local config files
     try {
-      const [mt5Res, vanCfgRes, ggCfgRes] = await Promise.all([
+      const [mt5Res, vanCfgRes, van21CfgRes, ggCfgRes, ggOrigCfgRes] = await Promise.all([
         fetch("/api/mt5/overview", { cache: "no-store" }),
         fetch("/api/configs/vanguard", { cache: "no-store" }),
+        fetch("/api/configs/vanguard-v21", { cache: "no-store" }),
         fetch("/api/configs/mql5-cand80-gold", { cache: "no-store" }),
+        fetch("/api/configs/gg-original", { cache: "no-store" }),
       ]);
 
-      if (vanCfgRes.ok) {
-        const vc = await vanCfgRes.json();
-        setConfigs((prev) =>
-          prev["vanguard"] ? prev : { ...prev, vanguard: { bot_id: "vanguard", config_json: vc, updated_at: "" } }
-        );
-      }
-      if (ggCfgRes.ok) {
-        const gc = await ggCfgRes.json();
-        setConfigs((prev) =>
-          prev["mql5-cand80-gold"]
-            ? prev
-            : { ...prev, "mql5-cand80-gold": { bot_id: "mql5-cand80-gold", config_json: gc, updated_at: "" } }
-        );
+      const cfgPairs: Array<[string, Response]> = [
+        ["vanguard", vanCfgRes],
+        ["vanguard-v21", van21CfgRes],
+        ["mql5-cand80-gold", ggCfgRes],
+        ["gg-original", ggOrigCfgRes],
+      ];
+      for (const [id, res] of cfgPairs) {
+        if (res.ok) {
+          const parsed = await res.json();
+          setConfigs((prev) =>
+            prev[id] ? prev : { ...prev, [id]: { bot_id: id, config_json: parsed, updated_at: "" } }
+          );
+        }
       }
 
       if (mt5Res.ok) {
@@ -281,10 +311,14 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
 
           const openPos: OpenPositionTelemetry[] = mt5Data.positions || [];
           const vanPos = openPos.filter((p) => p.magic === 1001 || p.magic === 26112504);
+          const van21Pos = openPos.filter((p) => p.magic === 26112503);
           const ggPos = openPos.filter((p) => p.magic === 2002 || p.magic === 998899);
+          const ggOrigPos = openPos.filter((p) => p.magic === 998898);
 
           const vanTrades = mergedTrades.filter((t) => t.bot_id === "vanguard");
+          const van21Trades = mergedTrades.filter((t) => t.bot_id === "vanguard-v21");
           const ggTrades = mergedTrades.filter((t) => t.bot_id === "mql5-cand80-gold");
+          const ggOrigTrades = mergedTrades.filter((t) => t.bot_id === "gg-original");
 
           setTelemetry((prev) => ({
             vanguard: {
@@ -297,6 +331,16 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
                 : vanPos,
               stats: computeTradesStats(vanTrades),
             },
+            "vanguard-v21": {
+              ...prev["vanguard-v21"],
+              ...(supaTelemetry["vanguard-v21"] || {}),
+              balance: mt5Data.account.balance,
+              equity: mt5Data.account.equity,
+              open_positions: supaTelemetry["vanguard-v21"]?.open_positions?.length
+                ? supaTelemetry["vanguard-v21"].open_positions
+                : van21Pos,
+              stats: computeTradesStats(van21Trades),
+            },
             "mql5-cand80-gold": {
               ...prev["mql5-cand80-gold"],
               ...(supaTelemetry["mql5-cand80-gold"] || {}),
@@ -306,6 +350,16 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
                 ? supaTelemetry["mql5-cand80-gold"].open_positions
                 : ggPos,
               stats: computeTradesStats(ggTrades),
+            },
+            "gg-original": {
+              ...prev["gg-original"],
+              ...(supaTelemetry["gg-original"] || {}),
+              balance: mt5Data.account.balance,
+              equity: mt5Data.account.equity,
+              open_positions: supaTelemetry["gg-original"]?.open_positions?.length
+                ? supaTelemetry["gg-original"].open_positions
+                : ggOrigPos,
+              stats: computeTradesStats(ggOrigTrades),
             },
           }));
           setTrades(mergedTrades);
@@ -325,17 +379,29 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
         equity: first.equity ?? prev.equity,
       }));
       const vanTrades = mergedTrades.filter((t) => t.bot_id === "vanguard");
+      const van21Trades = mergedTrades.filter((t) => t.bot_id === "vanguard-v21");
       const ggTrades = mergedTrades.filter((t) => t.bot_id === "mql5-cand80-gold");
+      const ggOrigTrades = mergedTrades.filter((t) => t.bot_id === "gg-original");
       setTelemetry((prev) => ({
         vanguard: {
           ...prev.vanguard,
           ...(supaTelemetry["vanguard"] || {}),
           stats: { ...computeTradesStats(vanTrades), ...(supaTelemetry["vanguard"]?.stats || {}) },
         },
+        "vanguard-v21": {
+          ...prev["vanguard-v21"],
+          ...(supaTelemetry["vanguard-v21"] || {}),
+          stats: { ...computeTradesStats(van21Trades), ...(supaTelemetry["vanguard-v21"]?.stats || {}) },
+        },
         "mql5-cand80-gold": {
           ...prev["mql5-cand80-gold"],
           ...(supaTelemetry["mql5-cand80-gold"] || {}),
           stats: { ...computeTradesStats(ggTrades), ...(supaTelemetry["mql5-cand80-gold"]?.stats || {}) },
+        },
+        "gg-original": {
+          ...prev["gg-original"],
+          ...(supaTelemetry["gg-original"] || {}),
+          stats: { ...computeTradesStats(ggOrigTrades), ...(supaTelemetry["gg-original"]?.stats || {}) },
         },
       }));
     }

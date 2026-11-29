@@ -7,8 +7,10 @@ import { Empty, Meter, PageHeader, Panel, money, pnlClass } from "@/components/u
 
 /** Vanguard shipped v2.2 on 2026-11-28 (earlier trail floors were the binding constraint). */
 const META: Record<string, { name: string; version: string }> = {
-  vanguard: { name: "Vanguard", version: "Vanguard_v2.2" },
-  "mql5-cand80-gold": { name: "GG CAND-80", version: "CAND80_v2.0" },
+  vanguard: { name: "Vanguard v2.2", version: "Vanguard_v2.2" },
+  "vanguard-v21": { name: "Vanguard v2.1", version: "Momentum_v1.1" },
+  "mql5-cand80-gold": { name: "GG CAND-80 v1.1", version: "CAND80_v1.1" },
+  "gg-original": { name: "GG CAND-80 v1.0", version: "CAND80_v1.0" },
 };
 
 export default function ScoreboardPage() {

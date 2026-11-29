@@ -38,7 +38,13 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
   const bot = telemetry[id];
   const botTrades = trades.filter((t) => t.bot_id === id);
   const stats = bot?.stats;
-  const name = id === "vanguard" ? "Vanguard" : "GG CAND-80";
+  const BOT_NAMES: Record<string, string> = {
+    vanguard: "Vanguard v2.2",
+    "vanguard-v21": "Vanguard v2.1",
+    "mql5-cand80-gold": "GG CAND-80 v1.1",
+    "gg-original": "GG CAND-80 v1.0",
+  };
+  const name = BOT_NAMES[id] ?? id;
   // See bots/page.tsx: pause state is the config we command, not the telemetry we hope to receive.
   const enabled = (configs[id]?.config_json as { enabled?: boolean } | undefined)?.enabled;
   const isPaused = enabled === false || bot?.status === "PAUSED";
