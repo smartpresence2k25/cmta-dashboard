@@ -1,0 +1,80 @@
+import { NextResponse } from "next/server";
+import { execFile } from "child_process";
+import { promisify } from "util";
+
+const execFileAsync = promisify(execFile);
+
+const PY_SCRIPT = `
+import json, datetime, MetaTrader5 as mt5
+if not mt5.initialize(timeout=4000):
+    print(json.dumps({"ok": False, "error": str(mt5.last_error())}))
+    raise SystemExit(0)
+acc = mt5.account_info()
+pos = mt5.positions_get() or []
+since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=30)
+deals = mt5.history_deals_get(since, datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=1)) or []
+xau_tick = mt5.symbol_info_tick("XAUUSD247z")
+btc_tick = mt5.symbol_info_tick("BTCUSDz")
+out = {
+    "ok": True,
+    "account": {
+        "login": acc.login if acc else 0,
+        "server": acc.server if acc else "",
+        "balance": round(acc.balance, 2) if acc else 0.0,
+        "equity": round(acc.equity, 2) if acc else 0.0,
+        "margin_free": round(acc.margin_free, 2) if acc else 0.0,
+        "profit": round(acc.profit, 2) if acc else 0.0,
+    },
+    "quotes": {
+        "BTCUSDz": {"bid": btc_tick.bid, "ask": btc_tick.ask, "spread": round(btc_tick.ask - btc_tick.bid, 2)} if btc_tick else None,
+        "XAUUSD247z": {"bid": xau_tick.bid, "ask": xau_tick.ask, "spread": round((xau_tick.ask - xau_tick.bid) * 1000, 0)} if xau_tick else None,
+    },
+    "positions": [
+        {
+            "ticket": p.ticket,
+            "symbol": p.symbol,
+            "magic": p.magic,
+            "side": "BUY" if p.type == 0 else "SELL",
+            "lots": p.volume,
+            "entry_price": p.price_open,
+            "current_price": p.price_current,
+            "sl": p.sl,
+            "tp": p.tp,
+            "pnl": round(p.profit + p.swap, 2),
+            "time_utc": datetime.datetime.fromtimestamp(p.time, datetime.timezone.utc).isoformat(),
+        } for p in pos
+    ],
+    "deals": [
+        {
+            "ticket": d.ticket,
+            "position_id": d.position_id,
+            "symbol": d.symbol,
+            "magic": d.magic,
+            "entry": d.entry,
+            "type": d.type,
+            "volume": d.volume,
+            "price": d.price,
+            "profit": d.profit,
+            "commission": d.commission,
+            "swap": d.swap,
+            "fee": d.fee,
+            "time": d.time,
+            "comment": d.comment,
+        } for d in deals if d.position_id and d.type in (0, 1)
+    ]
+}
+mt5.shutdown()
+print(json.dumps(out))
+`;
+
+export async function GET() {
+  if (process.platform !== "win32") {
+    return NextResponse.json({ ok: false, reason: "non_windows_host" });
+  }
+  try {
+    const { stdout } = await execFileAsync("python", ["-c", PY_SCRIPT], { timeout: 6000 });
+    return NextResponse.json(JSON.parse(stdout));
+  } catch (e) {
+    return NextResponse.json({ ok: false, error: String(e) });
+  }
+}

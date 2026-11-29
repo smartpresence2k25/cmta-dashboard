@@ -1,0 +1,25 @@
+# dependencies / build output
+node_modules/
+.next/
+out/
+build/
+*.tsbuildinfo
+
+# Secrets. NEVER commit these.
+# .env holds NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY and DASHBOARD_PASSWORD.
+# The two NEXT_PUBLIC_ values are safe to expose to a browser by design, but DASHBOARD_PASSWORD is
+# not, and a committed secret has to be rotated rather than deleted. Set all three in Vercel's
+# Environment Variables instead.
+.env
+.env.*
+!.env.example
+
+# logs / local junk
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# editor
+.vscode/
+.idea/
