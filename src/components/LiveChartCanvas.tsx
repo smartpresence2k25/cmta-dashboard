@@ -1,30 +1,16 @@
 "use client";
 
-import React, { useEffect, useRef, useState, useCallback } from "react";
-import { createChart, ColorType, CandlestickData, Time, ISeriesApi } from "lightweight-charts";
-import { ChevronDown, Maximize2, Minimize2, AlertCircle } from "lucide-react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { ChevronDown, Maximize2, Minimize2, AlertCircle, Check } from "lucide-react";
 import type { BotTrade } from "@/lib/types";
+import { ChartEngine, DARK, TF_SEC, type Candle, type ChartTrade, type HoverInfo, type TF } from "./chart/engine";
 
 export const TIMEFRAMES = ["1m", "5m", "15m", "1h", "4h"] as const;
-export type Timeframe = (typeof TIMEFRAMES)[number];
-/** lightweight-charts cannot read CSS variables, so the tokens from app/globals.css are mirrored here.
- * Keep in sync with @theme --color-* if those ever change. */
-const CHART = {
-  bg: "#0f1112", // --color-surface
-  text: "#8b8d90", // --color-label
-  grid: "#1c1e1f", // --color-surface2
-  border: "#26282b", // --color-line
-  buy: "#26c281", // --color-buy
-  sell: "#ef4d5f", // --color-sell
-} as const;
+export type Timeframe = TF;
 
-const TF_SEC: Record<Timeframe, number> = {
-  "1m": 60,
-  "5m": 300,
-  "15m": 900,
-  "1h": 3600,
-  "4h": 14400,
-};
+const LIVE_BARS = 1500;      // first load; the bridge default
+const PAGE_BARS = 1500;      // one history page when the viewport reaches the left edge
+const POLL_MS = 4000;
 
 interface LiveChartCanvasProps {
   symbol: string;
@@ -37,6 +23,44 @@ interface LiveChartCanvasProps {
   onToggleFullscreen?: () => void;
 }
 
+/** Small dropdown that closes on outside click. The bot list and the view settings both use it. */
+function Dropdown({
+  label, children, width = "w-56",
+}: { label: React.ReactNode; children: React.ReactNode; width?: string }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onOutside = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("mousedown", onOutside);
+    return () => document.removeEventListener("mousedown", onOutside);
+  }, [open]);
+  return (
+    <div ref={ref} className="relative">
+      <button
+        onClick={() => setOpen((v) => !v)}
+        className="flex items-center gap-1.5 rounded border border-line bg-surface2 px-2.5 py-1 text-xs text-fg hover:border-line2"
+      >
+        {label}
+        <ChevronDown size={12} className={open ? "rotate-180 transition-transform" : "transition-transform"} />
+      </button>
+      {open && (
+        <div
+          className={`absolute right-0 z-30 mt-1 ${width} rounded-md border border-line bg-surface shadow-xl`}
+          /* ~4 rows then scroll, with the scrollbar hidden but scrolling live. */
+          /* ~4 rows, then scroll. Caleb: "shows maybe the first 4 and then you can scroll". */
+          style={{ maxHeight: 132, overflowY: "auto", scrollbarWidth: "none" }}
+        >
+          <style>{`.cmta-dd::-webkit-scrollbar{display:none}`}</style>
+          <div className="cmta-dd py-1">{children}</div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function LiveChartCanvas({
   symbol,
   timeframe,
@@ -47,255 +71,279 @@ export function LiveChartCanvas({
   isFullscreen = false,
   onToggleFullscreen,
 }: LiveChartCanvasProps) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const seriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
-  const tfMenuRef = useRef<HTMLDivElement>(null);
+  const hostRef = useRef<HTMLDivElement>(null);
+  const cvRef = useRef<HTMLCanvasElement>(null);
+  const engineRef = useRef<ChartEngine | null>(null);
+  const loadingOlder = useRef(false);
+  const oldestLoaded = useRef<number>(0);
 
-  const [tfOpen, setTfOpen] = useState(false);
-  const [livePrice, setLivePrice] = useState<number | null>(null);
-  const [countdown, setCountdown] = useState("--:--");
   const [errorMsg, setErrorMsg] = useState("");
+  const [countdown, setCountdown] = useState("--:--");
+  const [legend, setLegend] = useState<Candle | null>(null);
+  const [hover, setHover] = useState<HoverInfo | null>(null);
+  const [botIds, setBotIds] = useState<string[]>([]);
+  const [visible, setVisible] = useState<Set<string>>(new Set());
+  const [showSlTp, setShowSlTp] = useState(true);
+  const [showWindow, setShowWindow] = useState(false);
+  const [inView, setInView] = useState({ n: 0, net: 0 });
+
+  const refreshDerived = useCallback(() => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    setLegend(eng.legendBar());
+    const v = eng.tradesInView();
+    setInView({ n: v.length, net: v.reduce((s, t) => s + t.net, 0) });
+  }, []);
+
+  // ------------------------------------------------------------ engine boot
+  useEffect(() => {
+    if (!cvRef.current) return;
+    const eng = new ChartEngine(cvRef.current);
+    eng.theme = DARK;
+    engineRef.current = eng;
+    eng.onHover = setHover;
+    eng.onViewChange = refreshDerived;
+    eng.onSelect = () => refreshDerived();
+    eng.onNeedHistory = (oldestTs: number) => {
+      if (loadingOlder.current || oldestLoaded.current === oldestTs) return;
+      loadingOlder.current = true;
+      oldestLoaded.current = oldestTs;
+      fetch(`/api/mt5/candles?symbol=${encodeURIComponent(symbol)}&tf=${eng.tf}&limit=${PAGE_BARS}&to=${oldestTs}`,
+        { cache: "no-store" })
+        .then((r) => r.json())
+        .then((j) => {
+          if (j?.ok && Array.isArray(j.candles)) eng.prependCandles(j.candles as Candle[]);
+        })
+        .catch(() => { /* a failed page must not break the live chart */ })
+        .finally(() => { loadingOlder.current = false; });
+    };
+    return () => { eng.destroy(); engineRef.current = null; };
+    // symbol is read inside the closure; the loader below re-runs on symbol change anyway.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshDerived]);
+
+  // --------------------------------------------------------------- candles
+  const load = useCallback(async (full: boolean) => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    eng.tf = timeframe;
+    eng.symbol = symbol;
+    try {
+      const res = await fetch(
+        `/api/mt5/candles?symbol=${encodeURIComponent(symbol)}&tf=${timeframe}` +
+          `&limit=${full ? LIVE_BARS : 3}`,
+        { cache: "no-store" }
+      );
+      const j = await res.json();
+      if (j?.ok && Array.isArray(j.candles) && j.candles.length) {
+        if (full) {
+          oldestLoaded.current = 0;
+          eng.setCandles(j.candles as Candle[], false);
+        } else {
+          // Poll only touches the newest bars, so panning and zoom survive a refresh. The old
+          // chart called setData() with the whole series every 5s, which is what made it lurch.
+          for (const c of j.candles as Candle[]) eng.updateLast(c);
+        }
+        setErrorMsg("");
+        refreshDerived();
+        return;
+      }
+      setErrorMsg(j?.error || j?.reason || "no candles returned");
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
+  }, [symbol, timeframe, refreshDerived]);
+
+  useEffect(() => { void load(true); }, [load]);
 
   useEffect(() => {
-    const onOutside = (e: MouseEvent) => {
-      if (tfMenuRef.current && !tfMenuRef.current.contains(e.target as Node)) setTfOpen(false);
-    };
-    if (tfOpen) document.addEventListener("mousedown", onOutside);
-    return () => document.removeEventListener("mousedown", onOutside);
-  }, [tfOpen]);
+    const id = setInterval(() => void load(false), POLL_MS);
+    return () => clearInterval(id);
+  }, [load]);
 
+  // ---------------------------------------------------------------- trades
+  useEffect(() => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    const mine = trades.filter((t) => t.symbol === symbol);
+    const ids = Array.from(new Set(mine.map((t) => t.bot_id))).sort();
+    setBotIds(ids);
+    setVisible((prev) => {
+      // Default to showing everything that has traded this symbol; keep the user's choice after.
+      if (prev.size === 0 && ids.length) return new Set(ids);
+      return prev;
+    });
+    eng.botOrder = ids;
+    eng.setTrades(
+      mine.map<ChartTrade>((t) => ({
+        id: t.ticket,
+        bot_id: t.bot_id,
+        side: t.side,
+        lots: t.lots,
+        entry_price: t.entry_price,
+        exit_price: t.exit_price,
+        opened_at: Math.floor(new Date(t.opened_at).getTime() / 1000),
+        closed_at: Math.floor(new Date(t.closed_at).getTime() / 1000),
+        net: t.net_pnl,
+        init_sl: t.init_sl ?? null,
+        init_tp: t.init_tp ?? null,
+      }))
+    );
+    refreshDerived();
+  }, [trades, symbol, refreshDerived]);
+
+  useEffect(() => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    eng.visibleBots = visible;
+    eng.showSlTp = showSlTp;
+    eng.showWindow = showWindow;
+    eng.draw();
+    refreshDerived();
+  }, [visible, showSlTp, showWindow, refreshDerived]);
+
+  // bar countdown
   useEffect(() => {
     const tick = () => {
-      const sec = TF_SEC[timeframe] || 300;
-      const now = Math.floor(Date.now() / 1000);
-      const rem = sec - (now % sec);
-      const h = Math.floor(rem / 3600);
-      const m = Math.floor((rem % 3600) / 60);
-      const s = rem % 60;
-      setCountdown(
-        h > 0
-          ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`
-          : `${m}:${String(s).padStart(2, "0")}`
-      );
+      const sec = TF_SEC[timeframe];
+      const left = sec - (Math.floor(Date.now() / 1000) % sec);
+      setCountdown(`${String(Math.floor(left / 60)).padStart(2, "0")}:${String(left % 60).padStart(2, "0")}`);
     };
     tick();
     const id = setInterval(tick, 1000);
     return () => clearInterval(id);
   }, [timeframe]);
 
-  const fetchCandles = useCallback(async () => {
-    if (!seriesRef.current) return;
-    setErrorMsg("");
-
-    try {
-      const mt5Res = await fetch(
-        `/api/mt5/candles?symbol=${encodeURIComponent(symbol)}&tf=${timeframe}`,
-        { cache: "no-store" }
-      );
-      if (mt5Res.ok) {
-        const json = await mt5Res.json();
-        if (json.ok && Array.isArray(json.candles) && json.candles.length > 0) {
-          const data: CandlestickData[] = json.candles.map(
-            (c: { time: number; open: number; high: number; low: number; close: number }) => ({
-              time: c.time as Time,
-              open: c.open,
-              high: c.high,
-              low: c.low,
-              close: c.close,
-            })
-          );
-          seriesRef.current.setData(data);
-          setLivePrice(json.quote?.bid ?? data[data.length - 1]?.close ?? null);
-          return;
-        }
-        if (json.error && json.reason !== "non_windows_host") {
-          setErrorMsg(json.error);
-        }
-      }
-
-      if (symbol.toUpperCase().includes("BTC")) {
-        const res = await fetch(
-          `https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=${timeframe}&limit=250`
-        );
-        const raw = await res.json();
-        if (Array.isArray(raw)) {
-          const data: CandlestickData[] = raw.map(
-            (k: [number, string, string, string, string]) => ({
-              time: Math.floor(k[0] / 1000) as Time,
-              open: parseFloat(k[1]),
-              high: parseFloat(k[2]),
-              low: parseFloat(k[3]),
-              close: parseFloat(k[4]),
-            })
-          );
-          seriesRef.current.setData(data);
-          setLivePrice(data[data.length - 1]?.close ?? null);
-          setErrorMsg("");
-        }
-      }
-    } catch (e) {
-      setErrorMsg(String(e));
-    }
-  }, [symbol, timeframe]);
-
-  useEffect(() => {
-    if (!containerRef.current) return;
-    const el = containerRef.current;
-
-    const chart = createChart(el, {
-      layout: {
-        background: { type: ColorType.Solid, color: CHART.bg },
-        textColor: CHART.text,
-        fontSize: 11,
-        fontFamily: '"Cascadia Mono", Consolas, ui-monospace, monospace',
-      },
-      grid: {
-        vertLines: { color: CHART.grid },
-        horzLines: { color: CHART.grid },
-      },
-      crosshair: { mode: 0 },
-      rightPriceScale: { borderColor: CHART.border },
-      timeScale: { borderColor: CHART.border, timeVisible: true, secondsVisible: false },
-      width: el.clientWidth,
-      height: el.clientHeight || 360,
+  const toggleBot = (id: string) =>
+    setVisible((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
     });
 
-    const candleSeries = chart.addCandlestickSeries({
-      upColor: CHART.buy,
-      downColor: CHART.sell,
-      borderVisible: false,
-      wickUpColor: CHART.buy,
-      wickDownColor: CHART.sell,
-    });
-    seriesRef.current = candleSeries;
-
-    fetchCandles();
-    const poll = setInterval(fetchCandles, 5000);
-
-    const ro = new ResizeObserver(() => {
-      if (el) chart.applyOptions({ width: el.clientWidth, height: el.clientHeight });
-    });
-    ro.observe(el);
-
-    return () => {
-      clearInterval(poll);
-      ro.disconnect();
-      seriesRef.current = null;
-      chart.remove();
-    };
-  }, [fetchCandles]);
-
-  // Compact small trade markers (size: 0)
-  useEffect(() => {
-    if (!seriesRef.current) return;
-    const matching = trades.filter((t) => t.symbol === symbol);
-    const markers = matching
-      .map((t) => ({
-        time: Math.floor(new Date(t.closed_at).getTime() / 1000) as Time,
-        position: (t.side === "BUY" ? "belowBar" : "aboveBar") as "belowBar" | "aboveBar",
-        color: t.net_pnl >= 0 ? CHART.buy : CHART.sell,
-        shape: (t.side === "BUY" ? "arrowUp" : "arrowDown") as "arrowUp" | "arrowDown",
-        size: 0,
-        text: `${t.side === "BUY" ? "B" : "S"} $${t.net_pnl.toFixed(0)}`,
-      }))
-      .sort((a, b) => Number(a.time) - Number(b.time));
-    try {
-      seriesRef.current.setMarkers(markers);
-    } catch {
-      // ignore out-of-range markers
-    }
-  }, [trades, symbol]);
+  const colorOf = (id: string) => engineRef.current?.botColor(id) ?? "#4da3ff";
+  const up = legend ? legend.close >= legend.open : true;
 
   return (
     <div className="card flex h-full flex-col overflow-hidden">
-      {/* Chart header: symbol, live price, bar countdown, timeframe. Segmented timeframes at width, a
-       * dropdown below it, so the row never wraps or overlaps. */}
-      <div className="flex items-center gap-3 border-b border-line px-3 py-2">
+      <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2">
         <span className="mono text-xs font-semibold text-fg">{symbol}</span>
-        {livePrice !== null && (
-          <span className="num text-xs font-semibold text-fg">
-            {livePrice.toLocaleString("en-US", { minimumFractionDigits: 2 })}
+        {legend && (
+          <span className={`mono text-xs ${up ? "text-buy" : "text-sell"}`}>
+            {legend.close.toFixed(2)}
           </span>
         )}
-        <span className="micro" title="Time until this bar closes">
-          {countdown}
-        </span>
+        <span className="mono text-[10px] text-label">{countdown}</span>
 
-        <div className="seg ml-auto hidden sm:flex" role="group" aria-label="Timeframe">
-          {TIMEFRAMES.map((tf) => (
-            <button
-              key={tf}
-              type="button"
-              data-active={tf === timeframe}
-              onClick={() => onTimeframeChange(tf)}
-            >
-              {tf}
-            </button>
-          ))}
-        </div>
+        <div className="ml-auto flex items-center gap-2">
+          {/* timeframes stay as buttons: five short labels, always worth one click */}
+          <div className="flex gap-0.5">
+            {TIMEFRAMES.map((tf) => (
+              <button
+                key={tf}
+                onClick={() => onTimeframeChange(tf)}
+                className={`rounded px-2 py-1 text-[11px] ${
+                  tf === timeframe ? "bg-fg text-surface" : "bg-surface2 text-label hover:text-fg"
+                }`}
+              >
+                {tf}
+              </button>
+            ))}
+          </div>
 
-        <div className="relative ml-auto sm:hidden" ref={tfMenuRef}>
-          <button
-            type="button"
-            onClick={() => setTfOpen((o) => !o)}
-            className="chip"
-            aria-expanded={tfOpen}
-            aria-label="Timeframe"
+          <Dropdown
+            label={
+              <span className="flex items-center gap-1.5">
+                <span className="text-label">Bots</span>
+                <span className="mono">{visible.size}/{botIds.length}</span>
+              </span>
+            }
           >
-            <span>{timeframe}</span>
-            <ChevronDown size={12} strokeWidth={1.5} />
-          </button>
-
-          {tfOpen && (
-            <div className="card absolute right-0 top-8 z-40 w-20 p-1" role="menu">
-              {TIMEFRAMES.map((tf) => (
+            {botIds.length === 0 && (
+              <div className="px-3 py-2 text-[11px] text-label">No trades on {symbol} yet.</div>
+            )}
+            {botIds.map((id) => {
+              const on = visible.has(id);
+              return (
                 <button
-                  key={tf}
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    onTimeframeChange(tf);
-                    setTfOpen(false);
-                  }}
-                  className={`mono block w-full rounded-control px-2 py-1 text-left text-2xs ${
-                    tf === timeframe
-                      ? "bg-cell font-semibold text-fg"
-                      : "text-label hover:bg-surface2 hover:text-fg"
-                  }`}
+                  key={id}
+                  onClick={() => toggleBot(id)}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[11px] hover:bg-surface2"
                 >
-                  {tf}
+                  <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: colorOf(id) }} />
+                  <span className={on ? "text-fg" : "text-label"}>{id}</span>
+                  {on && <Check size={12} className="ml-auto text-buy" />}
                 </button>
-              ))}
-            </div>
+              );
+            })}
+          </Dropdown>
+
+          <Dropdown label={<span className="text-label">View</span>} width="w-48">
+            <button onClick={() => engineRef.current?.fit()}
+              className="block w-full px-3 py-1.5 text-left text-[11px] text-fg hover:bg-surface2">
+              Fit price to view
+            </button>
+            <button onClick={() => engineRef.current?.toEnd()}
+              className="block w-full px-3 py-1.5 text-left text-[11px] text-fg hover:bg-surface2">
+              Jump to latest
+            </button>
+            <button onClick={() => setShowSlTp((v) => !v)}
+              className="flex w-full items-center px-3 py-1.5 text-left text-[11px] text-fg hover:bg-surface2">
+              SL / TP of selected
+              {showSlTp && <Check size={12} className="ml-auto text-buy" />}
+            </button>
+            <button onClick={() => setShowWindow((v) => !v)}
+              className="flex w-full items-center px-3 py-1.5 text-left text-[11px] text-fg hover:bg-surface2">
+              Shade every trade
+              {showWindow && <Check size={12} className="ml-auto text-buy" />}
+            </button>
+          </Dropdown>
+
+          {showExpandButton && onToggleFullscreen && (
+            <button onClick={onToggleFullscreen}
+              className="rounded border border-line bg-surface2 p-1 text-label hover:text-fg">
+              {isFullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+            </button>
           )}
         </div>
-
-        {showExpandButton && onToggleFullscreen && (
-          <button
-            type="button"
-            onClick={onToggleFullscreen}
-            className="icon-btn"
-            title={isFullscreen ? "Exit full screen" : "Full screen"}
-            aria-label={isFullscreen ? "Exit full screen" : "Full screen"}
-          >
-            {isFullscreen ? (
-              <Minimize2 size={14} strokeWidth={1.5} />
-            ) : (
-              <Maximize2 size={14} strokeWidth={1.5} />
-            )}
-          </button>
-        )}
       </div>
 
-      {/* a feed failure is shown verbatim, never swallowed */}
-      {errorMsg && (
-        <div className="mono flex items-center gap-1.5 border-b border-sell/25 bg-sell/10 px-3 py-1.5 text-2xs text-sell">
-          <AlertCircle size={12} strokeWidth={1.5} className="shrink-0" />
-          <span className="truncate">{errorMsg}</span>
-        </div>
-      )}
+      <div ref={hostRef} className={`relative flex-1 ${isFullscreen ? "" : heightClass}`}>
+        <canvas ref={cvRef} className="absolute inset-0 block h-full w-full" />
 
-      <div ref={containerRef} className={`w-full ${heightClass}`} />
+        {legend && (
+          <div className="mono pointer-events-none absolute left-3 top-2 z-10 text-[10px] text-label">
+            O {legend.open.toFixed(2)}  H {legend.high.toFixed(2)}  L {legend.low.toFixed(2)}{" "}
+            <span className={up ? "text-buy" : "text-sell"}>C {legend.close.toFixed(2)}</span>
+          </div>
+        )}
+        <div className="mono pointer-events-none absolute right-[84px] top-2 z-10 text-right text-[10px] text-label">
+          {inView.n} trade{inView.n === 1 ? "" : "s"} in view{" "}
+          <span className={inView.net >= 0 ? "text-buy" : "text-sell"}>
+            {inView.net >= 0 ? "+" : ""}{inView.net.toFixed(2)}
+          </span>
+        </div>
+
+        {hover && (
+          <div
+            className="mono pointer-events-none absolute z-20 rounded-md border border-line bg-surface/95 px-2.5 py-2 text-[10px] leading-relaxed shadow-xl"
+            style={{ left: Math.min(hover.x + 14, 520), top: hover.y + 14, whiteSpace: "pre" }}
+          >
+            <span style={{ color: colorOf(hover.trade.bot_id) }}>{hover.trade.bot_id}</span>
+            {`  #${hover.trade.id}\n`}
+            {`${hover.trade.side} ${hover.trade.lots} @ ${hover.trade.entry_price.toFixed(2)} -> ${hover.trade.exit_price.toFixed(2)}\n`}
+            <span className={hover.trade.net >= 0 ? "text-buy" : "text-sell"}>
+              net {hover.trade.net.toFixed(2)}
+            </span>
+          </div>
+        )}
+
+        {errorMsg && (
+          <div className="absolute bottom-2 left-3 z-10 flex items-center gap-1.5 text-[10px] text-sell">
+            <AlertCircle size={11} /> {errorMsg}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
