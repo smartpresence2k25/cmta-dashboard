@@ -1,12 +1,28 @@
 import { NextResponse } from "next/server";
 import { execFile } from "child_process";
 import { promisify } from "util";
+import { bridge } from "@/lib/bridge";
 
 // 2026-11-29: Next 15 caches a GET route handler that never touches the request object, and this
-// one reads live files, so a paused bot kept reporting itself as running until the server restarted.
+// one reads live state, so a paused bot kept reporting itself as running until the server restarted.
 // Caught by an end-to-end pause test, not by eye.
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
+
+// 2026-12-01. THIS ROUTE DID NOT GO THROUGH bridge().
+//
+// It hand-rolled its own fetch with only a Content-Type header, so once CMTA_BRIDGE_TOKEN was set
+// on the VPS every request here came back 401. The route then fell through to its local-python
+// fallback, which on Vercel hits `process.platform !== "win32"` and returns non_windows_host -- so
+// LiveProvider never called setAccount() and the dashboard showed BALANCE $0.00 / EQUITY $0.00
+// while the bridge was healthy and reporting $10,874.84 the whole time.
+//
+// It also read process.env.VPS_API_URL directly, which Next REPLACES at build time and which skips
+// the Supabase discovery entirely -- so a quick-tunnel restart blanked the page until someone
+// re-pasted the hostname into Vercel.
+//
+// bridge() solves all three: it sends X-CMTA-Token, reads the env at runtime, and falls through to
+// the url the VPS published when a pinned one is stale.
 
 const execFileAsync = promisify(execFile);
 
@@ -74,28 +90,26 @@ print(json.dumps(out))
 `;
 
 export async function GET() {
-  const vpsUrl = process.env.VPS_API_URL;
-  if (vpsUrl) {
-    try {
-      const res = await fetch(`${vpsUrl.replace(/\/$/, "")}/api/mt5/overview`, {
-        cache: "no-store",
-        headers: { "Content-Type": "application/json" },
-      });
-      if (res.ok) {
-        return NextResponse.json(await res.json());
-      }
-    } catch (e) {
-      // fallback to local check below
-    }
+  const viaBridge = await bridge("/api/mt5/overview");
+  if (viaBridge && viaBridge.status === 200) {
+    const data = viaBridge.data as { ok?: boolean };
+    if (data?.ok) return NextResponse.json({ ...data, source: "bridge" });
   }
 
+  // Only reached when there is no bridge, or it refused. Keep the reason: a silent fallback to
+  // "non_windows_host" is what made a token mismatch look like an idle dashboard.
+  const bridgeError =
+    viaBridge && viaBridge.status !== 200
+      ? (viaBridge.data as { error?: string })?.error ?? `bridge returned ${viaBridge.status}`
+      : "";
+
   if (process.platform !== "win32") {
-    return NextResponse.json({ ok: false, reason: "non_windows_host" });
+    return NextResponse.json({ ok: false, reason: "non_windows_host", error: bridgeError });
   }
   try {
     const { stdout } = await execFileAsync("python", ["-c", PY_SCRIPT], { timeout: 6000 });
-    return NextResponse.json(JSON.parse(stdout));
+    return NextResponse.json({ ...JSON.parse(stdout), source: "local-mt5" });
   } catch (e) {
-    return NextResponse.json({ ok: false, error: String(e) });
+    return NextResponse.json({ ok: false, error: bridgeError || String(e) });
   }
 }

@@ -19,7 +19,8 @@ export interface BotStats {
   wins: number;
   losses: number;
   win_rate: number;
-  profit_factor: number;
+  /** null = no losing trade in the window, so there is no ratio to report. Render as a dash. */
+  profit_factor: number | null;
   gross: number;
   comm: number;
   net_pnl: number;

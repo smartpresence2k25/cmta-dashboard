@@ -99,7 +99,7 @@ const EMPTY_STATS = {
   wins: 0,
   losses: 0,
   win_rate: 0,
-  profit_factor: 0,
+  profit_factor: null,
   gross: 0,
   comm: 0,
   net_pnl: 0,
@@ -148,7 +148,9 @@ function computeTradesStats(list: BotTrade[]) {
     wins,
     losses,
     win_rate: list.length > 0 ? (wins / list.length) * 100 : 0,
-    profit_factor: grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? 99.9 : 0,
+    // null, not 99.9. With no losing trade yet there is no profit factor to report, and the old
+    // sentinel rendered as "99.90" beside a one-trade sample as though it were a measurement.
+    profit_factor: grossLoss > 0 ? grossWin / grossLoss : null,
     gross: Number(totalGross.toFixed(2)),
     comm: Number(totalComm.toFixed(2)),
     net_pnl: Number(netTotal.toFixed(2)),
@@ -351,13 +353,21 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
         const next: Record<string, BotTelemetry> = {};
         for (const b of fleet) {
           const botTrades = mergedTrades.filter((t) => t.bot_id === b.bot_id);
+          // 2026-12-01. The spread used to be the other way round, so the STALE stats blob written
+          // into bot_telemetry overwrote the numbers computed from the live trade list. That is
+          // why a Vanguard card read "13W / 3L, profit factor 1.95" -- copied verbatim from a
+          // Supabase row -- next to a freshly computed net of -$992.84. Two sources, two time
+          // windows, rendered as one row, and no way to tell from the screen.
+          //
+          // Anything derivable from the trades is now computed here and wins. The archived blob is
+          // only a floor for a bot that has no trades in the window at all.
+          const computed = computeTradesStats(botTrades);
           next[b.bot_id] = {
             ...skeletonFor(b),
             ...(supaTelemetry[b.bot_id] ?? {}),
-            stats: {
-              ...computeTradesStats(botTrades),
-              ...(supaTelemetry[b.bot_id]?.stats ?? {}),
-            },
+            stats: botTrades.length > 0
+              ? computed
+              : { ...computed, ...(supaTelemetry[b.bot_id]?.stats ?? {}) },
           };
         }
         return next;

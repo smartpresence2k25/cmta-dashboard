@@ -117,7 +117,7 @@ export default function BotsPage() {
 
                 <div className="grid grid-cols-3 gap-2">
                   <Tile k="W / L" v={`${wins}W / ${losses}L`} />
-                  <Tile k="Profit factor" v={(bot?.stats?.profit_factor ?? 0).toFixed(2)} />
+                  <Tile k="Profit factor" v={bot?.stats?.profit_factor == null ? "—" : bot.stats.profit_factor.toFixed(2)} />
                   <Tile k="Net P&L" v={money(net)} cls={pnlClass(net)} />
                 </div>
 

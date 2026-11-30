@@ -117,7 +117,8 @@ export default function NotesPage() {
             {Object.values(telemetry).map((b) => (
               <Panel key={b.bot_id} title={b.bot_id} right={<Badge>{b.symbol}</Badge>}>
                 <div className="micro">
-                  {b.stats.wins}W / {b.stats.losses}L · PF {b.stats.profit_factor.toFixed(2)}
+                  {b.stats.wins}W / {b.stats.losses}L · PF{" "}
+                  {b.stats.profit_factor == null ? "—" : b.stats.profit_factor.toFixed(2)}
                 </div>
                 <div className={`num mt-1 text-sm font-semibold ${pnlClass(b.stats.net_pnl)}`}>
                   {money(b.stats.net_pnl)} <span className="micro">30d net</span>

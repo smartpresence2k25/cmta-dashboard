@@ -68,7 +68,7 @@ export default function ScoreboardPage() {
                   <div className="text-right">
                     <div className="micro uppercase tracking-wide">Profit factor</div>
                     <div className="num text-xs font-semibold text-fg">
-                      {(st?.profit_factor ?? 0).toFixed(2)}
+                      {st?.profit_factor == null ? "—" : st.profit_factor.toFixed(2)}
                     </div>
                   </div>
                   <div className="min-w-[110px] text-right">

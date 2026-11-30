@@ -72,9 +72,27 @@ const staticUrl = () => envVar("VPS_API_URL").replace(/\/$/, "");
 let discovered: { url: string; at: number } | null = null;
 const DISCOVERY_TTL_MS = 30_000;
 
-async function discoverBridgeUrl(): Promise<string> {
+/**
+ * 2026-12-01. VPS_API_URL used to WIN OUTRIGHT, and that is how the dashboard went completely dark
+ * after a tunnel restart: a hostname pinned in Vercel points at a quick tunnel that no longer
+ * exists, every call fails, and the discovery built precisely to survive this never runs because
+ * the pinned value short-circuited it. A pin is a preference, not a promise that the host is alive.
+ *
+ * Both candidates are returned now, static first, and `bridge()` falls through to the next one when
+ * a candidate cannot be reached. A stale pin costs one failed request instead of the whole page.
+ */
+async function bridgeCandidates(): Promise<string[]> {
+  const out: string[] = [];
+  const pinned = staticUrl();
+  if (pinned) out.push(pinned);
+  const found = await discoverBridgeUrl({ ignoreStatic: true });
+  if (found && found !== pinned) out.push(found);
+  return out;
+}
+
+async function discoverBridgeUrl(opts?: { ignoreStatic?: boolean }): Promise<string> {
   const STATIC_URL = staticUrl();
-  if (STATIC_URL) return STATIC_URL;
+  if (STATIC_URL && !opts?.ignoreStatic) return STATIC_URL;
   if (discovered && Date.now() - discovered.at < DISCOVERY_TTL_MS) return discovered.url;
 
   // SUPABASE_URL first, deliberately. NEXT_PUBLIC_* values are INLINED AT BUILD TIME, so reading one
@@ -115,33 +133,62 @@ function bridgeHeaders(): Record<string, string> {
   return h;
 }
 
-/** Call the bridge. Returns null when no bridge is configured or it cannot be reached. */
+/**
+ * Call the bridge. Returns null when no bridge is configured at all.
+ *
+ * Every candidate is tried in turn, so a stale pinned hostname falls through to the one the VPS
+ * published. A candidate that ANSWERS -- including with 401 or 404 -- is the live bridge and its
+ * response is returned as-is; only an unreachable host moves on to the next candidate.
+ */
 export async function bridge(
   route: string,
   init?: { method?: string; body?: unknown }
 ): Promise<{ status: number; data: unknown } | null> {
-  const base = await discoverBridgeUrl();
-  if (!base) return null;
-  try {
-    const res = await fetch(`${base}${route}`, {
-      method: init?.method ?? "GET",
-      cache: "no-store",
-      headers: bridgeHeaders(),
-      body: init?.body === undefined ? undefined : JSON.stringify(init.body),
-      signal: AbortSignal.timeout(8000),
-    });
-    let data: unknown = null;
+  const bases = await bridgeCandidates();
+  if (bases.length === 0) return null;
+
+  let lastError = "";
+  for (const base of bases) {
     try {
-      data = await res.json();
-    } catch {
-      data = { ok: false, error: `bridge returned ${res.status} with a non-JSON body` };
+      const res = await fetch(`${base}${route}`, {
+        method: init?.method ?? "GET",
+        cache: "no-store",
+        headers: bridgeHeaders(),
+        body: init?.body === undefined ? undefined : JSON.stringify(init.body),
+        signal: AbortSignal.timeout(8000),
+      });
+      let data: unknown = null;
+      try {
+        data = await res.json();
+      } catch {
+        data = { ok: false, error: `bridge returned ${res.status} with a non-JSON body` };
+      }
+      if (res.status === 401) {
+        // Worth saying plainly: this is a token mismatch, not an outage. VPS_API_TOKEN in Vercel
+        // must equal CMTA_BRIDGE_TOKEN in the VPS .env. Leaving this as a bare 401 is how the
+        // account header sat at $0.00 while the bridge was healthy the whole time.
+        data = {
+          ok: false,
+          error:
+            "bridge rejected the token (401). VPS_API_TOKEN in Vercel must match " +
+            "CMTA_BRIDGE_TOKEN in the VPS .env.",
+        };
+      }
+      return { status: res.status, data };
+    } catch (e) {
+      lastError = String(e);
+      // try the next candidate; a dead pinned hostname must not end the attempt
     }
-    return { status: res.status, data };
-  } catch (e) {
-    // Deliberately surfaced rather than swallowed. The previous build had empty catch blocks here,
-    // so a dead tunnel looked exactly like an idle dashboard: no data, no error, no explanation.
-    return { status: 502, data: { ok: false, error: `bridge unreachable: ${String(e)}` } };
   }
+  // Deliberately surfaced rather than swallowed. The previous build had empty catch blocks here,
+  // so a dead tunnel looked exactly like an idle dashboard: no data, no error, no explanation.
+  return {
+    status: 502,
+    data: {
+      ok: false,
+      error: `bridge unreachable on ${bases.length} candidate url(s): ${lastError}`,
+    },
+  };
 }
 
 /** Candidate locations of bots/registry.json when Next.js runs beside the bots. */
