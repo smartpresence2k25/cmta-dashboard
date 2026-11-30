@@ -1,10 +1,46 @@
 import { NextRequest, NextResponse } from "next/server";
 import fs from "fs/promises";
-import path from "path";
+import {
+  bridge,
+  getBot,
+  localConfigPath,
+  rejectedProtectedKeys,
+  PROTECTED_CONFIG_KEYS,
+} from "@/lib/bridge";
 
-const VANGUARD_CFG = path.resolve(process.cwd(), "..", "bots", "Vanguard", "configs", "vanguard.json");
-const GG_CFG = path.resolve(process.cwd(), "..", "bots", "gg", "config.json");
-const GG_ORIG_CFG = path.resolve(process.cwd(), "..", "bots", "gg", "original_config.json");
+// 2026-11-29: Next 15 caches a GET route handler that never touches the request object, and this
+// one reads live files, so a paused bot kept reporting itself as running until the server restarted.
+// Caught by an end-to-end pause test, not by eye.
+export const dynamic = "force-dynamic";
+export const revalidate = 0;
+
+/**
+ * Bot configuration, read and write.
+ *
+ * 2026-11-29 REWRITE. Three defects, all reachable from the UI:
+ *
+ *  1. The old PUT handled `vanguard` and then fell through to `return NextResponse.json({ ok: true,
+ *     config: body })` for EVERY other bot -- writing nothing and reporting success. GG and
+ *     vanguard-v21 edits never touched a file, and `LiveProvider.updateConfig` never looked at the
+ *     response anyway, so the UI showed "Saved" regardless. Nothing silently succeeds here now.
+ *  2. The VPS forward ran BEFORE the protected-key check, so the careful merge-and-rename logic
+ *     became dead code the moment VPS_API_URL was set -- i.e. in production. Validation happens
+ *     first now, and only a validated body is forwarded.
+ *  3. GET fell back to hardcoded literals that had drifted from the real configs, so the dashboard
+ *     could display parameters no bot was running. A failed read is reported as a failure.
+ */
+
+async function readOnDisk(botId: string) {
+  const bot = await getBot(botId);
+  if (!bot) return { bot: null as null, path: null as string | null, cfg: null as Record<string, unknown> | null };
+  const p = await localConfigPath(bot);
+  if (!p) return { bot, path: null, cfg: null };
+  try {
+    return { bot, path: p, cfg: JSON.parse(await fs.readFile(p, "utf-8")) as Record<string, unknown> };
+  } catch {
+    return { bot, path: p, cfg: null };
+  }
+}
 
 export async function GET(
   _req: NextRequest,
@@ -12,108 +48,43 @@ export async function GET(
 ) {
   const { botId } = await context.params;
 
-  const vpsUrl = process.env.VPS_API_URL;
-  if (vpsUrl) {
-    try {
-      const res = await fetch(`${vpsUrl.replace(/\/$/, "")}/api/configs/${encodeURIComponent(botId)}`, {
-        cache: "no-store",
-        headers: { "Content-Type": "application/json" },
-      });
-      if (res.ok) {
-        return NextResponse.json(await res.json());
-      }
-    } catch {
-      // fallback
-    }
+  const viaBridge = await bridge(`/api/configs/${encodeURIComponent(botId)}`);
+  if (viaBridge && viaBridge.status === 200) {
+    return NextResponse.json({ ...(viaBridge.data as object), source: "bridge" });
   }
-  if (botId === "vanguard") {
-    try {
-      const raw = await fs.readFile(VANGUARD_CFG, "utf-8");
-      return NextResponse.json(JSON.parse(raw));
-    } catch {
-      // Local-preview fallback only, used when the file cannot be read. 2026-11-29: these numbers
-      // had drifted from the real config (entry_cooldown_seconds said 45 where the bot uses 60),
-      // so the dashboard could display parameters the bot was not running. Kept in step with
-      // bots/Vanguard/configs/vanguard.json, and flagged so nobody mistakes it for live state.
-      return NextResponse.json({
-        _fallback: "vanguard.json could not be read - these are defaults, NOT the running config",
-        bot_id: "vanguard",
-        symbol: "BTCUSDz",
-        magic: 1001,
-        fixed_lot: 0.01,
-        max_spread_allowed: 15.0,
-        entry_cooldown_seconds: 60,
-        confluence_threshold: 7.5,
-        atr_sl_mult: 1.5,
-        atr_tp_mult: 3.5,
-        atr_be_trigger_mult: 0.85,
-        atr_trail_trigger_mult: 1.15,
-        atr_trail_dist_mult: 1.0,
-        high_atr_obi_guard: 350.0,
-        max_total_lots: 0.5,
-        min_margin_level_pct: 300.0,
-        min_free_margin_multiple: 5.0,
-        heartbeat_seconds: 900,
-        enabled: true,
-      });
-    }
+
+  const { bot, cfg } = await readOnDisk(botId);
+  if (!bot) {
+    return NextResponse.json({ ok: false, error: `unknown bot_id '${botId}'` }, { status: 404 });
   }
-  if (botId === "vanguard-v21") {
+  if (!bot.config_path) {
     return NextResponse.json({
-      bot_id: "vanguard-v21",
-      code_name: "Vanguard v2.1",
-      script: "bot.py",
-      symbol: "BTCUSDz",
-      magic: 26112503,
-      strategy: "binance_orderflow_momentum_v1_1",
-      max_lot: 0.05,
-      risk_usd: 5.0,
-      daily_loss_usd: 20.0,
-      max_entries: 4,
-      stop_distance: 90.0,
-      target_distance: 120.0,
-      max_hold_seconds: 60,
-      cooldown_seconds: 60,
-      enabled: true,
+      ok: true,
+      bot_id: botId,
+      config: null,
+      config_editable: false,
+      config_note: bot.config_note ?? "This bot has no editable config file.",
+      source: "registry",
     });
   }
-  if (botId === "gg-original") {
-    try {
-      const raw = await fs.readFile(GG_ORIG_CFG, "utf-8");
-      return NextResponse.json(JSON.parse(raw));
-    } catch {
-      return NextResponse.json({
-        bot_id: "gg-original",
-        engine: "python",
-        script: "original_live.py",
-        symbols: ["XAUUSD247z", "BTCUSDz"],
-        magic: 998898,
-        lots: 0.01,
-        max_spread_points: 60,
-        atr_multiplier: 0.002,
-        initial_stop: null,
-        exits: ["python trailing stop", "opposing H1 signal"],
-        enabled: true,
-      });
-    }
+  if (!cfg) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error:
+          `Could not read ${bot.config_path} from this host, and the bridge did not answer. ` +
+          `Showing nothing rather than stale defaults, which is what used to happen here.`,
+      },
+      { status: 503 }
+    );
   }
-  try {
-    const raw = await fs.readFile(GG_CFG, "utf-8");
-    return NextResponse.json(JSON.parse(raw));
-  } catch {
-    return NextResponse.json({
-      bot_id: "gg",
-      engine: "python",
-      symbols: ["XAUUSD247z", "BTCUSDz"],
-      magic: 998899,
-      lots: 0.01,
-      max_spread_points: 60,
-      atr_mult: 0.002,
-      initial_stop: null,
-      exits: ["python trailing stop", "opposing H1 signal"],
-      enabled: true,
-    });
-  }
+  return NextResponse.json({
+    ok: true,
+    bot_id: botId,
+    config: cfg,
+    config_editable: Boolean(bot.config_editable),
+    source: "local-file",
+  });
 }
 
 export async function PUT(
@@ -121,73 +92,97 @@ export async function PUT(
   context: { params: Promise<{ botId: string }> }
 ) {
   const { botId } = await context.params;
-  const body = await req.json();
-
-  const vpsUrl = process.env.VPS_API_URL;
-  if (vpsUrl) {
-    try {
-      const res = await fetch(`${vpsUrl.replace(/\/$/, "")}/api/configs/${encodeURIComponent(botId)}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      if (res.ok) {
-        return NextResponse.json(await res.json());
-      }
-    } catch {
-      // fallback
-    }
+  let incoming: Record<string, unknown>;
+  try {
+    incoming = ((await req.json()) ?? {}) as Record<string, unknown>;
+  } catch {
+    return NextResponse.json({ ok: false, error: "body is not valid JSON" }, { status: 400 });
   }
-  if (botId === "vanguard") {
-    try {
-      // 2026-11-29 (code audit D7). This used to write `body` verbatim, straight over the live
-      // path. Three problems, all of them reachable from the dashboard UI:
-      //   1. A direct fs.writeFile is not atomic, so the running bot could read a half-written
-      //      file. Vanguard survives that, but only by luck of its try/except.
-      //   2. The body was unvalidated, so a PUT carrying a different `magic` was persisted and the
-      //      bot adopted it on the next restart -- ORPHANING any open position, because it would
-      //      stop recognising its own trade. bot_config.save_bot_config protects exactly these keys
-      //      and this route bypassed it entirely.
-      //   3. A body that merely OMITTED `magic` left the file without it, and the shared loader
-      //      then supplied the LIVE bot's 26112504 from DEFAULTS.
-      // Fix: merge onto what is on disk, never let the identity keys move, write atomically.
-      const PROTECTED = ["bot_id", "code_name", "script", "magic"] as const;
 
-      let onDisk: Record<string, unknown> = {};
-      try {
-        onDisk = JSON.parse(await fs.readFile(VANGUARD_CFG, "utf-8"));
-      } catch {
-        return NextResponse.json(
-          { ok: false, error: "vanguard.json is missing or unparseable; refusing to write a new one (the bot's identity keys live in it)" },
-          { status: 409 }
-        );
-      }
+  const bot = await getBot(botId);
+  if (!bot) {
+    return NextResponse.json({ ok: false, error: `unknown bot_id '${botId}'` }, { status: 404 });
+  }
+  if (!bot.config_editable) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error:
+          bot.config_note ??
+          `${bot.name} has no dashboard-editable config. Nothing was written.`,
+      },
+      { status: 501 }
+    );
+  }
 
-      const incoming = (body ?? {}) as Record<string, unknown>;
-      const rejected = PROTECTED.filter(
-        (k) => k in incoming && JSON.stringify(incoming[k]) !== JSON.stringify(onDisk[k])
+  // Strip the UI's own bookkeeping and the commentary keys before anything else looks at the body.
+  const clean: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(incoming)) {
+    if (!k.startsWith("_")) clean[k] = v;
+  }
+
+  // Validate FIRST, against what is actually on disk where we can see it. The bridge repeats this
+  // check on the VPS; doing it here too means a bad edit is refused with a clear message even when
+  // the bridge is the one that will perform the write.
+  const { cfg: onDisk, path: cfgPath } = await readOnDisk(botId);
+  if (onDisk) {
+    const rejected = rejectedProtectedKeys(clean, onDisk);
+    if (rejected.length) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            `Refusing to change protected key(s): ${rejected.join(", ")}. ` +
+            `Identity and symbol are fixed for a running bot - moving a magic mid-run orphans any ` +
+            `open position, because the bot stops recognising its own trade.`,
+          protected: PROTECTED_CONFIG_KEYS,
+        },
+        { status: 400 }
       );
-      if (rejected.length) {
-        return NextResponse.json(
-          { ok: false, error: `refusing to change protected key(s): ${rejected.join(", ")}` },
-          { status: 400 }
-        );
-      }
-
-      const merged: Record<string, unknown> = { ...onDisk };
-      for (const [k, v] of Object.entries(incoming)) {
-        if (!(PROTECTED as readonly string[]).includes(k)) merged[k] = v;
-      }
-      for (const k of PROTECTED) merged[k] = onDisk[k];
-
-      // Atomic: write beside the target, then rename over it, so a reader sees old or new, never half.
-      const tmp = VANGUARD_CFG + ".tmp";
-      await fs.writeFile(tmp, JSON.stringify(merged, null, 2) + "\n", "utf-8");
-      await fs.rename(tmp, VANGUARD_CFG);
-      return NextResponse.json({ ok: true, config: merged });
-    } catch (e) {
-      return NextResponse.json({ ok: false, error: String(e) }, { status: 500 });
     }
   }
-  return NextResponse.json({ ok: true, config: body });
+  for (const k of PROTECTED_CONFIG_KEYS) delete clean[k];
+
+  // The bridge owns the write when there is one: it is on the same machine as the bots.
+  const viaBridge = await bridge(`/api/configs/${encodeURIComponent(botId)}`, {
+    method: "PUT",
+    body: clean,
+  });
+  if (viaBridge) {
+    const data = (viaBridge.data ?? {}) as { ok?: boolean };
+    if (viaBridge.status === 200 && data.ok) {
+      return NextResponse.json({ ...(data as object), via: "bridge" });
+    }
+    // Only fall through to a local write if the bridge is unreachable. A bridge that answered with a
+    // refusal is a real answer and must be shown, not worked around.
+    if (viaBridge.status !== 502) {
+      return NextResponse.json({ ...(data as object), via: "bridge" }, { status: viaBridge.status });
+    }
+  }
+
+  if (!cfgPath || !onDisk) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error:
+          `Nothing was written. The bridge did not answer and ${bot.config_path} is not reachable ` +
+          `from this host. Set VPS_API_URL to the tunnel URL.`,
+        bridge: viaBridge?.data ?? null,
+      },
+      { status: 503 }
+    );
+  }
+
+  try {
+    const merged = { ...onDisk, ...clean };
+    for (const k of PROTECTED_CONFIG_KEYS) {
+      if (k in onDisk) merged[k] = onDisk[k];
+    }
+    const tmp = `${cfgPath}.tmp`;
+    await fs.writeFile(tmp, JSON.stringify(merged, null, 2) + "\n", "utf-8");
+    await fs.rename(tmp, cfgPath);
+    return NextResponse.json({ ok: true, bot_id: botId, config: merged, via: "local atomic write" });
+  } catch (e) {
+    return NextResponse.json({ ok: false, error: String(e) }, { status: 500 });
+  }
 }

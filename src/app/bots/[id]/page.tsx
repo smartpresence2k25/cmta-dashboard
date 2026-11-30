@@ -30,7 +30,7 @@ import type { BotTrade } from "@/lib/types";
 
 export default function BotDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
-  const { telemetry, trades, configs, toggleBotEnabled } = useLive();
+  const { telemetry, trades, bots, toggleBotEnabled } = useLive();
   const [configOpen, setConfigOpen] = useState(false);
   const [selectedTrade, setSelectedTrade] = useState<BotTrade | null>(null);
   const [activeTab, setActiveTab] = useState<"trades" | "terminal">("trades");
@@ -38,17 +38,14 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
   const bot = telemetry[id];
   const botTrades = trades.filter((t) => t.bot_id === id);
   const stats = bot?.stats;
-  const BOT_NAMES: Record<string, string> = {
-    vanguard: "Vanguard v2.2",
-    "vanguard-v21": "Vanguard v2.1",
-    "mql5-cand80-gold": "GG CAND-80 v1.1",
-    "gg-original": "GG CAND-80 v1.0",
-  };
-  const name = BOT_NAMES[id] ?? id;
-  // See bots/page.tsx: pause state is the config we command, not the telemetry we hope to receive.
-  const enabled = (configs[id]?.config_json as { enabled?: boolean } | undefined)?.enabled;
-  const isPaused = enabled === false || bot?.status === "PAUSED";
-  const status = bot?.status ?? "OFFLINE";
+  // 2026-11-29: the name used to come from a hardcoded map in this file, which is also where the old
+  // "Vanguard v2.2" mislabelling lived. It comes from bots/registry.json now.
+  const meta = bots.find((b) => b.bot_id === id);
+  const name = meta?.name ?? id;
+  // Pause state is what the FLEET reports, not the command we sent. The old version read back its
+  // own write, which is why the button always looked like it had worked.
+  const isPaused = meta?.enabled === false || meta?.status === "PAUSED";
+  const status = meta?.status ?? bot?.status ?? "UNKNOWN";
   const net = stats?.net_pnl ?? 0;
 
   return (
@@ -67,9 +64,14 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
             </Link>
             <div className="mt-1 flex flex-wrap items-center gap-2">
               <h1 className="mono text-md font-semibold text-fg">{name}</h1>
-              <Badge>{bot?.symbol ?? "—"}</Badge>
+              <Badge>{meta?.symbol ?? bot?.symbol ?? "—"}</Badge>
+              <Badge>MAGIC {meta?.magic ?? "—"}</Badge>
               <span className="mono inline-flex items-center gap-1.5 text-2xs text-label">
-                <StatusDot tone={isPaused ? "warn" : status === "OFFLINE" ? "neutral" : "buy"} />
+                <StatusDot
+                  tone={
+                    isPaused ? "warn" : status === "OFFLINE" || status === "UNKNOWN" ? "neutral" : "buy"
+                  }
+                />
                 {status}
               </span>
             </div>
@@ -144,8 +146,18 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
           <Empty>No executed trades for {name} in the last 30 days.</Empty>
         </Panel>
       ) : (
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-          {botTrades.map((t) => {
+        /* 2026-11-29 (Caleb): the trade list used to grow down the page, so inspecting one bot meant
+           scrolling the whole document past dozens of cards. It lives in a fixed box now, about four
+           rows tall, with its own scroll. `scrollbar-hide` keeps the wheel and trackpad working while
+           hiding the bar itself, which is the same treatment the config modal already used. */
+        <div
+          className="scrollbar-hide max-h-[22rem] overflow-y-auto pr-0.5"
+          role="region"
+          aria-label={`Executed trades for ${name}, scrollable`}
+          tabIndex={0}
+        >
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {botTrades.map((t) => {
             const isWin = t.net_pnl > 0;
             return (
               <button
@@ -185,8 +197,14 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
                   </span>
                 </div>
               </button>
-            );
-          })}
+              );
+            })}
+          </div>
+          {botTrades.length > 4 && (
+            <p className="micro sticky bottom-0 bg-gradient-to-t from-surface to-transparent pt-3 text-center">
+              {botTrades.length} trades - scroll inside this panel for the rest
+            </p>
+          )}
         </div>
       )}
 

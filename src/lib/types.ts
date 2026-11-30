@@ -34,9 +34,14 @@ export interface BotStats {
 }
 
 export interface BotTelemetry {
-  bot_id: string; // "vanguard" | "mql5-cand80-gold"
+  // bot_id is whatever bots/registry.json says. It is NOT a fixed union any more: the whole point of
+  // the registry is that adding a bot needs no code change here.
+  bot_id: string;
   bot_type: "PYTHON_BOT" | "MQL5_EA";
-  status: "SCANNING" | "IN_TRADE" | "PAUSED" | "OFFLINE" | "ERROR";
+  // UNKNOWN is deliberate and honest: it means nothing on this machine can see the broker, so the
+  // status cannot be determined. The old code inferred SCANNING from "no open position", which
+  // reported a crashed bot as healthy for as long as the telemetry pump kept running.
+  status: "SCANNING" | "IN_TRADE" | "PAUSED" | "OFFLINE" | "ERROR" | "UNKNOWN";
   symbol: string;
   balance: number;
   equity: number;

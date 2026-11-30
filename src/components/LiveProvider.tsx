@@ -1,7 +1,23 @@
 "use client";
 
-import React, { createContext, useContext, useEffect, useState, useCallback } from "react";
-import { supabase, isSupabaseConfigured } from "@/lib/supabase";
+/**
+ * Live state for the whole dashboard.
+ *
+ * 2026-11-29 REWRITE. The bot list used to be hardcoded here twice -- a magic-to-bot_id map and a
+ * four-entry telemetry skeleton -- and in four other files besides. Adding a bot meant editing all of
+ * them, and they had already drifted apart. Everything now comes from /api/bots, which reads
+ * bots/registry.json, so a new entry there produces a card with no code change at all.
+ *
+ * Also fixed here:
+ *  * `updateConfig` ignored the PUT response, so a write the server refused still reported "Saved".
+ *    It returns the server's verdict now, and ConfigModal shows it.
+ *  * `toggleBotEnabled` wrote `enabled` into a config blob that no bot read. It calls the real
+ *    pause/resume route, and the button state comes from telemetry rather than from the command we
+ *    just sent.
+ */
+
+import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from "react";
+import { supabase } from "@/lib/supabase";
 import type {
   AccountInfo,
   BotTelemetry,
@@ -28,8 +44,35 @@ interface Mt5Deal {
   comment: string;
 }
 
+export interface FleetBot {
+  bot_id: string;
+  name: string;
+  version?: string;
+  engine: "python" | "mql5";
+  magic: number;
+  symbol: string;
+  description?: string;
+  config_editable?: boolean;
+  config_note?: string | null;
+  expect_low_win_rate?: boolean;
+  notes?: string;
+  status?: string;
+  enabled?: boolean;
+  open_positions?: OpenPositionTelemetry[];
+  balance?: number;
+  equity?: number;
+}
+
+export interface SaveResult {
+  ok: boolean;
+  error?: string;
+}
+
 interface LiveContextType {
   account: AccountInfo;
+  bots: FleetBot[];
+  fleetSource: string;
+  fleetNote: string;
   telemetry: Record<string, BotTelemetry>;
   configs: Record<string, BotConfigRecord>;
   trades: BotTrade[];
@@ -39,8 +82,8 @@ interface LiveContextType {
   localMt5Connected: boolean;
   schemaMissing: boolean;
   refreshAll: () => Promise<void>;
-  updateConfig: (botId: string, newConfig: Record<string, unknown>) => Promise<boolean>;
-  toggleBotEnabled: (botId: string) => Promise<void>;
+  updateConfig: (botId: string, newConfig: Record<string, unknown>) => Promise<SaveResult>;
+  toggleBotEnabled: (botId: string) => Promise<SaveResult>;
   addNote: (
     title: string,
     content: string,
@@ -116,7 +159,12 @@ function computeTradesStats(list: BotTrade[]) {
   };
 }
 
-function groupMt5Deals(deals: Mt5Deal[]): BotTrade[] {
+/**
+ * Pair MT5 deals into trades and attribute each to a bot BY MAGIC, using the registry rather than a
+ * hardcoded map. Legs are paired on position_id, so entry price, exit price and duration are all
+ * real -- unlike the Supabase rows, where entry_price and opened_at were both copied from the exit.
+ */
+function groupMt5Deals(deals: Mt5Deal[], magicToBot: Map<number, string>): BotTrade[] {
   const groups = new Map<number, Mt5Deal[]>();
   for (const d of deals) {
     if (!groups.has(d.position_id)) groups.set(d.position_id, []);
@@ -129,19 +177,11 @@ function groupMt5Deals(deals: Mt5Deal[]): BotTrade[] {
     if (ins.length === 0 || outs.length === 0) continue;
     const inDeal = ins[0];
     const outDeal = outs[outs.length - 1];
-    const magic = inDeal.magic;
-    let botId = "other";
-    // Route each deal to its exact bot cohort by magic number
-    if (magic === 1001) botId = "vanguard";
-    else if (magic === 26112504 && inDeal.time >= 1795737600) botId = "vanguard";
-    else if (magic === 26112503) botId = "vanguard-v21";
-    else if (magic === 2002 || magic === 998899) botId = "mql5-cand80-gold";
-    else if (magic === 998898) botId = "gg-original";
-    else continue;
+    const botId = magicToBot.get(inDeal.magic);
+    if (!botId) continue;
 
     const gross = legs.reduce((a, l) => a + l.profit, 0);
     const comm = legs.reduce((a, l) => a + l.commission + l.fee + l.swap, 0);
-    const net = gross + comm;
 
     trades.push({
       ticket: pid,
@@ -153,15 +193,31 @@ function groupMt5Deals(deals: Mt5Deal[]): BotTrade[] {
       exit_price: outDeal.price,
       gross: Number(gross.toFixed(2)),
       comm: Number(comm.toFixed(2)),
-      net_pnl: Number(net.toFixed(2)),
+      net_pnl: Number((gross + comm).toFixed(2)),
       dur_sec: Math.max(0, outDeal.time - inDeal.time),
       opened_at: new Date(inDeal.time * 1000).toISOString(),
       closed_at: new Date(outDeal.time * 1000).toISOString(),
-      exit_reason: outDeal.comment || "MT5 Broker Execution",
+      exit_reason: outDeal.comment || "MT5 broker execution",
     });
   }
   trades.sort((a, b) => b.closed_at.localeCompare(a.closed_at));
   return trades;
+}
+
+function skeletonFor(b: FleetBot): BotTelemetry {
+  return {
+    bot_id: b.bot_id,
+    bot_type: b.engine === "mql5" ? "MQL5_EA" : "PYTHON_BOT",
+    status: (b.status as BotTelemetry["status"]) ?? "OFFLINE",
+    symbol: b.symbol,
+    balance: b.balance ?? 0,
+    equity: b.equity ?? 0,
+    open_positions: b.open_positions ?? [],
+    last_signal: "",
+    error_log: "",
+    stats: { ...EMPTY_STATS },
+    updated_at: "",
+  };
 }
 
 export function LiveProvider({ children }: { children: React.ReactNode }) {
@@ -173,60 +229,10 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
     margin_free: 0,
     profit: 0,
   });
-  const [telemetry, setTelemetry] = useState<Record<string, BotTelemetry>>({
-    vanguard: {
-      bot_id: "vanguard",
-      bot_type: "PYTHON_BOT",
-      status: "OFFLINE",
-      symbol: "BTCUSDz",
-      balance: 0,
-      equity: 0,
-      open_positions: [],
-      last_signal: "Waiting for live telemetry...",
-      error_log: "",
-      stats: { ...EMPTY_STATS },
-      updated_at: "",
-    },
-    "vanguard-v21": {
-      bot_id: "vanguard-v21",
-      bot_type: "PYTHON_BOT",
-      status: "OFFLINE",
-      symbol: "BTCUSDz",
-      balance: 0,
-      equity: 0,
-      open_positions: [],
-      last_signal: "Waiting for live telemetry...",
-      error_log: "",
-      stats: { ...EMPTY_STATS },
-      updated_at: "",
-    },
-    "mql5-cand80-gold": {
-      bot_id: "mql5-cand80-gold",
-      bot_type: "PYTHON_BOT",
-      status: "OFFLINE",
-      symbol: "XAUUSD247z",
-      balance: 0,
-      equity: 0,
-      open_positions: [],
-      last_signal: "Waiting for live telemetry...",
-      error_log: "",
-      stats: { ...EMPTY_STATS },
-      updated_at: "",
-    },
-    "gg-original": {
-      bot_id: "gg-original",
-      bot_type: "PYTHON_BOT",
-      status: "OFFLINE",
-      symbol: "XAUUSD247z",
-      balance: 0,
-      equity: 0,
-      open_positions: [],
-      last_signal: "Waiting for live telemetry...",
-      error_log: "",
-      stats: { ...EMPTY_STATS },
-      updated_at: "",
-    },
-  });
+  const [bots, setBots] = useState<FleetBot[]>([]);
+  const [fleetSource, setFleetSource] = useState("");
+  const [fleetNote, setFleetNote] = useState("");
+  const [telemetry, setTelemetry] = useState<Record<string, BotTelemetry>>({});
   const [configs, setConfigs] = useState<Record<string, BotConfigRecord>>({});
   const [trades, setTrades] = useState<BotTrade[]>([]);
   const [notes, setNotes] = useState<BotNote[]>([]);
@@ -234,37 +240,44 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
   const [connected, setConnected] = useState(false);
   const [localMt5Connected, setLocalMt5Connected] = useState(false);
   const [schemaMissing, setSchemaMissing] = useState(false);
+  const botsRef = useRef<FleetBot[]>([]);
 
   const refreshAll = useCallback(async () => {
-    let mergedTrades: BotTrade[] = [];
-    let supaTelemetry: Record<string, BotTelemetry> = {};
+    // ---------------------------------------------------------------- 1. the fleet
+    let fleet: FleetBot[] = [];
+    try {
+      const res = await fetch("/api/bots", { cache: "no-store" });
+      const data = await res.json();
+      if (Array.isArray(data?.bots)) {
+        fleet = data.bots as FleetBot[];
+        setBots(fleet);
+        botsRef.current = fleet;
+      }
+      setFleetSource(String(data?.source ?? ""));
+      setFleetNote(String(data?.note ?? data?.error ?? ""));
+    } catch (e) {
+      setFleetNote(`Could not load the bot registry: ${String(e)}`);
+    }
+    if (fleet.length === 0) fleet = botsRef.current;
+    const magicToBot = new Map<number, string>(fleet.map((b) => [b.magic, b.bot_id]));
 
-    // 1. Fetch from Supabase if configured
+    // ---------------------------------------------------------------- 2. Supabase archive
+    let mergedTrades: BotTrade[] = [];
+    const supaTelemetry: Record<string, BotTelemetry> = {};
     if (supabase) {
       try {
-        const [tRes, trRes, cRes, nRes] = await Promise.all([
+        const [tRes, trRes, nRes] = await Promise.all([
           supabase.from("bot_telemetry").select("*"),
           supabase.from("bot_trades").select("*").order("closed_at", { ascending: false }).limit(200),
-          supabase.from("bot_configs").select("*"),
           supabase.from("bot_notes").select("*").order("created_at", { ascending: false }).limit(100),
         ]);
-
         if (tRes.status === 404 || trRes.status === 404) {
           setSchemaMissing(true);
         } else {
           setSchemaMissing(false);
           setConnected(true);
-          if (tRes.data) {
-            for (const row of tRes.data) {
-              supaTelemetry[row.bot_id] = row as BotTelemetry;
-            }
-          }
+          for (const row of tRes.data ?? []) supaTelemetry[(row as BotTelemetry).bot_id] = row as BotTelemetry;
           if (trRes.data) mergedTrades = trRes.data as BotTrade[];
-          if (cRes.data) {
-            const cmap: Record<string, BotConfigRecord> = {};
-            for (const row of cRes.data) cmap[row.bot_id] = row as BotConfigRecord;
-            setConfigs((prev) => ({ ...prev, ...cmap }));
-          }
           if (nRes.data) setNotes(nRes.data as BotNote[]);
         }
       } catch {
@@ -272,140 +285,85 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
-    // 2. Fetch from local MT5 Bridge (if running on localhost Windows) & local config files
+    // ---------------------------------------------------------------- 3. live MT5 via the bridge
+    let mt5Ok = false;
     try {
-      const [mt5Res, vanCfgRes, van21CfgRes, ggCfgRes, ggOrigCfgRes] = await Promise.all([
+      const [mt5Res, ...cfgRes] = await Promise.all([
         fetch("/api/mt5/overview", { cache: "no-store" }),
-        fetch("/api/configs/vanguard", { cache: "no-store" }),
-        fetch("/api/configs/vanguard-v21", { cache: "no-store" }),
-        fetch("/api/configs/mql5-cand80-gold", { cache: "no-store" }),
-        fetch("/api/configs/gg-original", { cache: "no-store" }),
+        ...fleet.map((b) => fetch(`/api/configs/${encodeURIComponent(b.bot_id)}`, { cache: "no-store" })),
       ]);
 
-      const cfgPairs: Array<[string, Response]> = [
-        ["vanguard", vanCfgRes],
-        ["vanguard-v21", van21CfgRes],
-        ["mql5-cand80-gold", ggCfgRes],
-        ["gg-original", ggOrigCfgRes],
-      ];
-      for (const [id, res] of cfgPairs) {
-        if (res.ok) {
-          const parsed = await res.json();
-          setConfigs((prev) =>
-            prev[id] ? prev : { ...prev, [id]: { bot_id: id, config_json: parsed, updated_at: "" } }
-          );
-        }
-      }
-
-      if (mt5Res.ok) {
-        const mt5Data = await mt5Res.json();
-        if (mt5Data.ok) {
-          setLocalMt5Connected(true);
-          if (mt5Data.account) setAccount(mt5Data.account);
-          if (mt5Data.quotes) setQuotes(mt5Data.quotes);
-
-          const mt5Trades = groupMt5Deals(mt5Data.deals || []);
-          if (mt5Trades.length > mergedTrades.length) {
-            mergedTrades = mt5Trades;
+      const cfgMap: Record<string, BotConfigRecord> = {};
+      await Promise.all(
+        fleet.map(async (b, i) => {
+          try {
+            const parsed = await cfgRes[i].json();
+            if (parsed?.config) {
+              cfgMap[b.bot_id] = { bot_id: b.bot_id, config_json: parsed.config, updated_at: "" };
+            }
+          } catch {
+            /* a single unreadable config must not blank the whole page */
           }
+        })
+      );
+      if (Object.keys(cfgMap).length) setConfigs((prev) => ({ ...prev, ...cfgMap }));
 
-          const openPos: OpenPositionTelemetry[] = mt5Data.positions || [];
-          const vanPos = openPos.filter((p) => p.magic === 1001 || p.magic === 26112504);
-          const van21Pos = openPos.filter((p) => p.magic === 26112503);
-          const ggPos = openPos.filter((p) => p.magic === 2002 || p.magic === 998899);
-          const ggOrigPos = openPos.filter((p) => p.magic === 998898);
+      const mt5Data = await mt5Res.json();
+      if (mt5Data?.ok) {
+        mt5Ok = true;
+        setLocalMt5Connected(true);
+        if (mt5Data.account) setAccount(mt5Data.account);
+        if (mt5Data.quotes) setQuotes(mt5Data.quotes);
 
-          const vanTrades = mergedTrades.filter((t) => t.bot_id === "vanguard");
-          const van21Trades = mergedTrades.filter((t) => t.bot_id === "vanguard-v21");
-          const ggTrades = mergedTrades.filter((t) => t.bot_id === "mql5-cand80-gold");
-          const ggOrigTrades = mergedTrades.filter((t) => t.bot_id === "gg-original");
+        const mt5Trades = groupMt5Deals((mt5Data.deals ?? []) as Mt5Deal[], magicToBot);
+        if (mt5Trades.length > mergedTrades.length) mergedTrades = mt5Trades;
 
-          setTelemetry((prev) => ({
-            vanguard: {
-              ...prev.vanguard,
-              ...(supaTelemetry["vanguard"] || {}),
-              balance: mt5Data.account.balance,
-              equity: mt5Data.account.equity,
-              open_positions: supaTelemetry["vanguard"]?.open_positions?.length
-                ? supaTelemetry["vanguard"].open_positions
-                : vanPos,
-              stats: computeTradesStats(vanTrades),
-            },
-            "vanguard-v21": {
-              ...prev["vanguard-v21"],
-              ...(supaTelemetry["vanguard-v21"] || {}),
-              balance: mt5Data.account.balance,
-              equity: mt5Data.account.equity,
-              open_positions: supaTelemetry["vanguard-v21"]?.open_positions?.length
-                ? supaTelemetry["vanguard-v21"].open_positions
-                : van21Pos,
-              stats: computeTradesStats(van21Trades),
-            },
-            "mql5-cand80-gold": {
-              ...prev["mql5-cand80-gold"],
-              ...(supaTelemetry["mql5-cand80-gold"] || {}),
-              balance: mt5Data.account.balance,
-              equity: mt5Data.account.equity,
-              open_positions: supaTelemetry["mql5-cand80-gold"]?.open_positions?.length
-                ? supaTelemetry["mql5-cand80-gold"].open_positions
-                : ggPos,
-              stats: computeTradesStats(ggTrades),
-            },
-            "gg-original": {
-              ...prev["gg-original"],
-              ...(supaTelemetry["gg-original"] || {}),
-              balance: mt5Data.account.balance,
-              equity: mt5Data.account.equity,
-              open_positions: supaTelemetry["gg-original"]?.open_positions?.length
-                ? supaTelemetry["gg-original"].open_positions
-                : ggOrigPos,
-              stats: computeTradesStats(ggOrigTrades),
-            },
-          }));
-          setTrades(mergedTrades);
-          return;
-        }
+        const openPos: OpenPositionTelemetry[] = mt5Data.positions ?? [];
+        setTelemetry(() => {
+          const next: Record<string, BotTelemetry> = {};
+          for (const b of fleet) {
+            const own = openPos.filter((p) => p.magic === b.magic);
+            const botTrades = mergedTrades.filter((t) => t.bot_id === b.bot_id);
+            next[b.bot_id] = {
+              ...skeletonFor(b),
+              ...(supaTelemetry[b.bot_id] ?? {}),
+              status: (b.status as BotTelemetry["status"]) ?? "UNKNOWN",
+              balance: mt5Data.account?.balance ?? 0,
+              equity: mt5Data.account?.equity ?? 0,
+              open_positions: own,
+              stats: computeTradesStats(botTrades),
+            };
+          }
+          return next;
+        });
+        setTrades(mergedTrades);
+        return;
+      } else {
+        setLocalMt5Connected(false);
       }
     } catch {
-      // Local MT5 not available (e.g. Vercel cloud)
+      setLocalMt5Connected(false);
     }
 
-    // Fallback: purely Supabase state (e.g., on Vercel)
-    if (Object.keys(supaTelemetry).length > 0) {
-      const first = Object.values(supaTelemetry)[0];
-      setAccount((prev) => ({
-        ...prev,
-        balance: first.balance ?? prev.balance,
-        equity: first.equity ?? prev.equity,
-      }));
-      const vanTrades = mergedTrades.filter((t) => t.bot_id === "vanguard");
-      const van21Trades = mergedTrades.filter((t) => t.bot_id === "vanguard-v21");
-      const ggTrades = mergedTrades.filter((t) => t.bot_id === "mql5-cand80-gold");
-      const ggOrigTrades = mergedTrades.filter((t) => t.bot_id === "gg-original");
-      setTelemetry((prev) => ({
-        vanguard: {
-          ...prev.vanguard,
-          ...(supaTelemetry["vanguard"] || {}),
-          stats: { ...computeTradesStats(vanTrades), ...(supaTelemetry["vanguard"]?.stats || {}) },
-        },
-        "vanguard-v21": {
-          ...prev["vanguard-v21"],
-          ...(supaTelemetry["vanguard-v21"] || {}),
-          stats: { ...computeTradesStats(van21Trades), ...(supaTelemetry["vanguard-v21"]?.stats || {}) },
-        },
-        "mql5-cand80-gold": {
-          ...prev["mql5-cand80-gold"],
-          ...(supaTelemetry["mql5-cand80-gold"] || {}),
-          stats: { ...computeTradesStats(ggTrades), ...(supaTelemetry["mql5-cand80-gold"]?.stats || {}) },
-        },
-        "gg-original": {
-          ...prev["gg-original"],
-          ...(supaTelemetry["gg-original"] || {}),
-          stats: { ...computeTradesStats(ggOrigTrades), ...(supaTelemetry["gg-original"]?.stats || {}) },
-        },
-      }));
+    // ---------------------------------------------------------------- 4. no live MT5
+    if (!mt5Ok) {
+      setTelemetry(() => {
+        const next: Record<string, BotTelemetry> = {};
+        for (const b of fleet) {
+          const botTrades = mergedTrades.filter((t) => t.bot_id === b.bot_id);
+          next[b.bot_id] = {
+            ...skeletonFor(b),
+            ...(supaTelemetry[b.bot_id] ?? {}),
+            stats: {
+              ...computeTradesStats(botTrades),
+              ...(supaTelemetry[b.bot_id]?.stats ?? {}),
+            },
+          };
+        }
+        return next;
+      });
+      setTrades(mergedTrades);
     }
-    setTrades(mergedTrades);
   }, []);
 
   useEffect(() => {
@@ -414,39 +372,53 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
     return () => clearInterval(timer);
   }, [refreshAll]);
 
-  const updateConfig = async (botId: string, newConfig: Record<string, unknown>): Promise<boolean> => {
-    const now = new Date().toISOString();
-    setConfigs((prev) => ({
-      ...prev,
-      [botId]: { bot_id: botId, config_json: newConfig, updated_at: now },
-    }));
-
-    // Save locally to JSON config if on localhost
+  /** Save a config. Returns the SERVER's verdict -- the old version always claimed success. */
+  const updateConfig = async (
+    botId: string,
+    newConfig: Record<string, unknown>
+  ): Promise<SaveResult> => {
+    let result: SaveResult = { ok: false, error: "no response from the server" };
     try {
-      await fetch(`/api/configs/${botId}`, {
+      const res = await fetch(`/api/configs/${encodeURIComponent(botId)}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(newConfig),
       });
-    } catch {
-      // ignore on Vercel
+      const data = await res.json().catch(() => ({}));
+      result = res.ok && data?.ok ? { ok: true } : { ok: false, error: data?.error ?? `HTTP ${res.status}` };
+    } catch (e) {
+      result = { ok: false, error: String(e) };
     }
 
-    // Save to Supabase if configured & schema exists
-    if (supabase && !schemaMissing) {
-      const { error } = await supabase
-        .from("bot_configs")
-        .upsert({ bot_id: botId, config_json: newConfig, updated_at: now });
-      if (error) return false;
+    if (result.ok) {
+      setConfigs((prev) => ({
+        ...prev,
+        [botId]: { bot_id: botId, config_json: newConfig, updated_at: new Date().toISOString() },
+      }));
+      if (supabase && !schemaMissing) {
+        // Supabase is the archive, not the source of truth. A failure here does not undo the write
+        // that already landed on the VPS, so it must not be reported as a failed save.
+        await supabase
+          .from("bot_configs")
+          .upsert({ bot_id: botId, config_json: newConfig, updated_at: new Date().toISOString() });
+      }
+      await refreshAll();
     }
-    return true;
+    return result;
   };
 
-  const toggleBotEnabled = async (botId: string) => {
-    const cur = configs[botId]?.config_json ?? {};
-    const nextEnabled = !(cur.enabled ?? true);
-    await updateConfig(botId, { ...cur, enabled: nextEnabled });
-    await refreshAll();
+  /** Pause or resume. Hits the real route; state afterwards comes from the refresh, not from us. */
+  const toggleBotEnabled = async (botId: string): Promise<SaveResult> => {
+    const current = botsRef.current.find((b) => b.bot_id === botId);
+    const action = current?.enabled === false ? "resume" : "pause";
+    try {
+      const res = await fetch(`/api/bots/${encodeURIComponent(botId)}/${action}`, { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      await refreshAll();
+      return res.ok && data?.ok ? { ok: true } : { ok: false, error: data?.error ?? `HTTP ${res.status}` };
+    } catch (e) {
+      return { ok: false, error: String(e) };
+    }
   };
 
   const addNote = async (
@@ -475,6 +447,9 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
     <LiveContext.Provider
       value={{
         account,
+        bots,
+        fleetSource,
+        fleetNote,
         telemetry,
         configs,
         trades,

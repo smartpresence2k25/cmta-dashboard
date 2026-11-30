@@ -2,6 +2,12 @@ import { NextResponse } from "next/server";
 import { execFile } from "child_process";
 import { promisify } from "util";
 
+// 2026-11-29: Next 15 caches a GET route handler that never touches the request object, and this
+// one reads live files, so a paused bot kept reporting itself as running until the server restarted.
+// Caught by an end-to-end pause test, not by eye.
+export const dynamic = "force-dynamic";
+export const revalidate = 0;
+
 const execFileAsync = promisify(execFile);
 
 const PY_SCRIPT = `
