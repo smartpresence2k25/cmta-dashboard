@@ -132,6 +132,12 @@ export class ChartEngine {
 
     this.cv.addEventListener("mousedown", this.onDown);
     this.cv.addEventListener("wheel", this.onWheel, { passive: false });
+    // Touch: one finger pans, two fingers pinch. Without these the chart was completely inert on
+    // a phone -- no pan, no zoom -- because mouse events never fire there.
+    this.cv.addEventListener("touchstart", this.onTouchStart, { passive: false });
+    this.cv.addEventListener("touchmove", this.onTouchMove, { passive: false });
+    this.cv.addEventListener("touchend", this.onTouchEnd);
+    this.cv.addEventListener("touchcancel", this.onTouchEnd);
     this.cv.addEventListener("dblclick", this.onDbl);
     this.cv.addEventListener("mouseleave", this.onLeave);
     window.addEventListener("mousemove", this.onMove);
@@ -146,6 +152,10 @@ export class ChartEngine {
     this.ro.disconnect();
     this.cv.removeEventListener("mousedown", this.onDown);
     this.cv.removeEventListener("wheel", this.onWheel);
+    this.cv.removeEventListener("touchstart", this.onTouchStart);
+    this.cv.removeEventListener("touchmove", this.onTouchMove);
+    this.cv.removeEventListener("touchend", this.onTouchEnd);
+    this.cv.removeEventListener("touchcancel", this.onTouchEnd);
     this.cv.removeEventListener("dblclick", this.onDbl);
     this.cv.removeEventListener("mouseleave", this.onLeave);
     window.removeEventListener("mousemove", this.onMove);
@@ -442,7 +452,9 @@ export class ChartEngine {
 
   private drawAxes(step: number, vticks: Array<[number, number]>) {
     const { ctx, theme } = this;
-    ctx.fillStyle = theme.panel;
+    // Same paper as the plot. A different fill here made the scale look like part of the page
+    // chrome rather than part of the chart, which is why it did not read as draggable.
+    ctx.fillStyle = theme.paper;
     ctx.fillRect(this.plotW, 0, AXIS_W, this.H);
     ctx.fillRect(0, this.plotH, this.W, AXIS_H);
     ctx.strokeStyle = theme.line;
@@ -572,8 +584,13 @@ export class ChartEngine {
       } else {
         this.rightIdx = Math.round(this.drag.rightIdx - (x - this.drag.x) / this.barW);
         this.clampRight();
-        if (!this.autoScale) {
-          const dp = ((y - this.drag.y) / (this.plotH - PAD_TOP - PAD_BOT)) * (this.drag.hi - this.drag.lo);
+        // Dragging the chart body moves BOTH axes, as every trading chart does. Previously the
+        // vertical half only worked once auto-scaling happened to be off, which it never is by
+        // default -- so the chart simply would not pan up or down.
+        const dy = y - this.drag.y;
+        if (Math.abs(dy) > 2) {
+          this.autoScale = false;
+          const dp = (dy / (this.plotH - PAD_TOP - PAD_BOT)) * (this.drag.hi - this.drag.lo);
           this.lo = this.drag.lo + dp; this.hi = this.drag.hi + dp;
         }
       }
@@ -597,7 +614,17 @@ export class ChartEngine {
   private onWheel = (e: WheelEvent) => {
     if (!this.candles.length) return;
     e.preventDefault();
-    const { x } = this.local(e);
+    const { x, y } = this.local(e);
+    if (x > this.plotW) {
+      // Over the price axis: zoom PRICE about the cursor, the way dragging the axis does.
+      this.autoScale = false;
+      const at = this.yToPrice(y);
+      const f = e.deltaY < 0 ? 1 / 1.15 : 1.15;
+      this.lo = at - (at - this.lo) * f;
+      this.hi = at + (this.hi - at) * f;
+      this.draw();
+      return;
+    }
     const anchor = this.xToIdx(x);
     this.barW = Math.min(44, Math.max(0.8, this.barW * (e.deltaY < 0 ? 1.18 : 1 / 1.18)));
     this.rightIdx = Math.round(anchor + (this.plotW - x - this.barW / 2) / this.barW);
@@ -607,6 +634,96 @@ export class ChartEngine {
   };
 
   private onDbl = () => { this.autoScale = true; this.draw(); };
+
+  // ----------------------------------------------------------------- touch
+  // One finger pans time and price. Two fingers pinch: horizontal spread changes bar width,
+  // vertical spread changes the price scale, so both axes are reachable without a mouse.
+  private touch: {
+    x: number; y: number; rightIdx: number; lo: number; hi: number;
+    dist: number; barW: number; axis: boolean; moved: boolean;
+  } | null = null;
+
+  private touchPoint(t: Touch) {
+    const r = this.cv.getBoundingClientRect();
+    return { x: t.clientX - r.left, y: t.clientY - r.top };
+  }
+  private spread(e: TouchEvent) {
+    const a = this.touchPoint(e.touches[0]);
+    const b = this.touchPoint(e.touches[1]);
+    return { dx: Math.abs(a.x - b.x), dy: Math.abs(a.y - b.y), cx: (a.x + b.x) / 2 };
+  }
+
+  private onTouchStart = (e: TouchEvent) => {
+    if (!this.candles.length) return;
+    e.preventDefault();
+    const p = this.touchPoint(e.touches[0]);
+    let dist = 0;
+    if (e.touches.length >= 2) {
+      const s = this.spread(e);
+      dist = Math.hypot(s.dx, s.dy);
+    }
+    this.touch = {
+      x: p.x, y: p.y, rightIdx: this.rightIdx, lo: this.lo, hi: this.hi,
+      dist, barW: this.barW, axis: p.x > this.plotW, moved: false,
+    };
+  };
+
+  private onTouchMove = (e: TouchEvent) => {
+    if (!this.touch || !this.candles.length) return;
+    e.preventDefault();
+
+    if (e.touches.length >= 2 && this.touch.dist > 0) {
+      const s = this.spread(e);
+      const now = Math.hypot(s.dx, s.dy);
+      const f = now / this.touch.dist;
+      if (s.dx >= s.dy) {
+        this.barW = Math.min(44, Math.max(0.8, this.touch.barW * f));
+        this.clampRight();
+      } else {
+        this.autoScale = false;
+        const mid = (this.touch.lo + this.touch.hi) / 2;
+        this.lo = mid - (mid - this.touch.lo) / f;
+        this.hi = mid + (this.touch.hi - mid) / f;
+      }
+      this.touch.moved = true;
+      this.onViewChange?.();
+      this.draw();
+      return;
+    }
+
+    const p = this.touchPoint(e.touches[0]);
+    if (Math.hypot(p.x - this.touch.x, p.y - this.touch.y) > 4) this.touch.moved = true;
+
+    if (this.touch.axis) {
+      this.autoScale = false;
+      const mid = (this.touch.lo + this.touch.hi) / 2;
+      const f = Math.exp((p.y - this.touch.y) / 180);
+      this.lo = mid - (mid - this.touch.lo) * f;
+      this.hi = mid + (this.touch.hi - mid) * f;
+    } else {
+      this.rightIdx = Math.round(this.touch.rightIdx - (p.x - this.touch.x) / this.barW);
+      this.clampRight();
+      const dy = p.y - this.touch.y;
+      if (Math.abs(dy) > 2) {
+        this.autoScale = false;
+        const dp = (dy / (this.plotH - PAD_TOP - PAD_BOT)) * (this.touch.hi - this.touch.lo);
+        this.lo = this.touch.lo + dp; this.hi = this.touch.hi + dp;
+      }
+    }
+    this.onViewChange?.();
+    this.draw();
+  };
+
+  private onTouchEnd = (e: TouchEvent) => {
+    // A tap that never moved selects a trade, the same as a click.
+    if (this.touch && !this.touch.moved && !this.touch.axis) {
+      const t = this.hit(this.touch.x, this.touch.y);
+      this.focus = t ? t.id : null;
+      this.onSelect?.(t);
+      this.draw();
+    }
+    if (!e.touches || e.touches.length === 0) this.touch = null;
+  };
 
   // ------------------------------------------------------------------- api
   fit() { this.autoScale = true; this.draw(); }

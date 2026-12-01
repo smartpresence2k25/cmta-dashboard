@@ -309,7 +309,12 @@ export function LiveChartCanvas({
       </div>
 
       <div ref={hostRef} className={`relative flex-1 ${isFullscreen ? "" : heightClass}`}>
-        <canvas ref={cvRef} className="absolute inset-0 block h-full w-full" />
+        <canvas
+          ref={cvRef}
+          className="absolute inset-0 block h-full w-full"
+          /* without this the browser scrolls the page instead of giving us the gesture */
+          style={{ touchAction: "none" }}
+        />
 
         {legend && (
           <div className="mono pointer-events-none absolute left-3 top-2 z-10 text-[10px] text-label">
